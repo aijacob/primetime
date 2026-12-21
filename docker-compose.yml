@@ -1,0 +1,20 @@
+# Minimal setup if you already run your own HTTPS proxy. For a full server setup with automatic HTTPS,
+# use deploy/docker-compose.yml and deploy/install.sh (see docs/deploy-hostinger.md).
+services:
+  primetime:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4100:4100"   # put Caddy/nginx/Cloudflare Tunnel in front for HTTPS
+    volumes:
+      - primetime-data:/data
+    environment:
+      PRIMETIME_PUBLIC_URL: https://primetime.example.com
+      PRIMETIME_TRUST_PROXY: "1"   # your proxy sets X-Forwarded-For
+      PRIMETIME_TZ: Asia/Dubai
+    # Platform app keys: put them in a .env file next to this one, or in /data/.env, or the dashboard.
+    env_file:
+      - path: .env
+        required: false
+volumes:
+  primetime-data:
