@@ -1,0 +1,51 @@
+{
+  "name": "primetime",
+  "version": "0.2.0",
+  "description": "Self-hosted social media autopilot: queue months of posts, publish at your audience's peak hours, learn from the results, and drive it all from Claude over MCP.",
+  "type": "module",
+  "bin": {
+    "primetime": "bin/primetime.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "web",
+    "docs",
+    "claude-plugin",
+    "examples",
+    "windows",
+    "deploy",
+    ".env.example"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node bin/primetime.js start",
+    "mcp": "node bin/primetime.js mcp",
+    "test": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "optionalDependencies": {
+    "playwright-core": "^1.65.2"
+  },
+  "keywords": [
+    "social media",
+    "scheduler",
+    "instagram",
+    "tiktok",
+    "linkedin",
+    "x",
+    "mcp",
+    "claude"
+  ],
+  "author": "Athul Iyju Jacob <aijacob@oldport.ae>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aijacob/primetime.git"
+  },
+  "homepage": "https://github.com/aijacob/primetime#readme",
+  "bugs": {
+    "url": "https://github.com/aijacob/primetime/issues"
+  }
+}

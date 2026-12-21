@@ -1,0 +1,48 @@
+# primetime on a server, with Caddy in front for automatic HTTPS.
+# Settings live in deploy/.env (copy .env.example). Start with: bash install.sh
+name: primetime
+
+services:
+  primetime:
+    build: ..
+    image: primetime:local
+    restart: unless-stopped
+    environment:
+      PRIMETIME_PUBLIC_URL: https://${PRIMETIME_DOMAIN:?set PRIMETIME_DOMAIN in deploy/.env}
+      PRIMETIME_TZ: ${PRIMETIME_TZ:-Asia/Dubai}
+      PRIMETIME_TRUST_PROXY: "1"          # Caddy sets X-Forwarded-For; primetime is not reachable any other way
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - primetime-data:/data              # database, encryption key, media library
+      - ./backups:/backups                # nightly backups land here on the server's disk
+    expose:
+      - "4100"                            # only Caddy can reach it; no port is opened on the server
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    depends_on: [primetime]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PRIMETIME_DOMAIN: ${PRIMETIME_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data                  # HTTPS certificates
+      - caddy-config:/config
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+volumes:
+  primetime-data:
+  caddy-data:
+  caddy-config:

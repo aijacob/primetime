@@ -1,0 +1,8 @@
+{
+  "name": "primetime",
+  "version": "0.2.0",
+  "description": "Plan, check and schedule months of social posts through primetime, timed to each audience's peak hours.",
+  "author": { "name": "Athul Iyju Jacob" },
+  "license": "MIT",
+  "keywords": ["social media", "scheduling", "content calendar", "mcp"]
+}
