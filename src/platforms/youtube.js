@@ -55,4 +55,9 @@ async function metrics({ creds, target }) {
   return { views: +it.viewCount || 0, likes: +it.likeCount || 0, comments: +it.commentCount || 0, raw: it };
 }
 
-export default { id: 'youtube', oauth, refresh, publish, metrics };
+const stats = async ({ creds }) => {
+  const s = (await http('https://www.googleapis.com/youtube/v3/channels', { headers: { authorization: `Bearer ${creds.access_token}` }, query: { part: 'statistics', mine: 'true' } })).data.items?.[0]?.statistics;
+  return s && !s.hiddenSubscriberCount ? Number(s.subscriberCount) : undefined;
+};
+
+export default { id: 'youtube', oauth, refresh, publish, metrics, stats };

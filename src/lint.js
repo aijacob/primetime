@@ -1,6 +1,7 @@
 // Pre-publish checks: hard platform limits (errors) and reach advice (warnings/tips).
 import { SPECS } from './platforms/specs.js';
 import { all, get } from './db.js';
+import { splitThread } from './util.js';
 
 const URL_RE = /https?:\/\/[^\s]+/g;
 const TAG_RE = /(^|[^\p{L}\p{N}_&])#([\p{L}\p{N}_]+)/gu;
@@ -35,7 +36,7 @@ export function lengthFor(platform, text) {
   return [...text].length;
 }
 
-const splitThread = (body) => body.split(/\n-{3,}\n/).map((s) => s.trim());
+export const THREADABLE = ['x', 'threads', 'mastodon', 'bluesky'];
 
 export function lintPost({ platform, body = '', media = [], options = {}, format = 'auto', accountId } = {}) {
   const spec = SPECS[platform];
@@ -46,18 +47,20 @@ export function lintPost({ platform, body = '', media = [], options = {}, format
   const hashtags = [...body.matchAll(TAG_RE)].map((m) => m[2].toLowerCase());
   const mentions = [...body.matchAll(MENTION_RE)];
   const links = body.match(URL_RE) || [];
-  const acctMeta = accountId ? JSON.parse(get('SELECT meta FROM accounts WHERE id = ?', accountId)?.meta || '{}') : {};
+  const acct = accountId ? get('SELECT meta, driver FROM accounts WHERE id = ?', accountId) : null;
+  const acctMeta = JSON.parse(acct?.meta || '{}');
   let max = acctMeta.max_chars || spec.maxChars();
   if (platform === 'telegram' && media.length) max = spec.captionMax;
-  const threadable = ['x', 'threads', 'mastodon'].includes(platform);
+  const threadable = THREADABLE.includes(platform);
   const parts = threadable ? splitThread(body) : [body];
   const chars = parts.map((p) => lengthFor(platform, p));
 
   if (!body.trim() && !media.length) errors.push('Nothing to post: add text or media.');
+  if (parts.length > 1 && acct?.driver === 'browser') errors.push(`Posting through Chrome can't build a thread. Send one post, or connect ${spec.name} by API.`);
   chars.forEach((c, i) => {
     if (c > max) errors.push(`${parts.length > 1 ? `Part ${i + 1}` : 'Text'} is ${c} characters; ${spec.name} allows ${max}.`);
   });
-  if (!threadable && /\n-{3,}\n/.test(body) && platform !== 'reddit') warnings.push(`"---" thread splits only work on X and Threads; on ${spec.name} it will post as one block.`);
+  if (!threadable && splitThread(body).length > 1 && platform !== 'reddit') warnings.push(`"---" thread splits only work on X, Threads, Mastodon and Bluesky; on ${spec.name} it will post as one block.`);
   if (spec.requiresMedia && !media.length) errors.push(`${spec.name} needs ${spec.requiresVideo ? 'a video' : 'an image or video'}.`);
   if (spec.requiresVideo && !videos.length) errors.push(`${spec.name} needs a video.`);
   if (images.length > spec.maxImages) errors.push(`${spec.name} takes at most ${spec.maxImages} images over the API (you have ${images.length}).`);
@@ -67,8 +70,8 @@ export function lintPost({ platform, body = '', media = [], options = {}, format
 
   switch (platform) {
     case 'instagram': {
-      if (hashtags.length > 30) errors.push(`Instagram allows 30 hashtags (you have ${hashtags.length}).`);
-      else if (hashtags.length > 8) warnings.push(`${hashtags.length} hashtags. Instagram now favours 3–5 specific ones; long tag walls read as spam.`);
+      if (hashtags.length > 30) errors.push(`Instagram's API refuses more than 30 hashtags (you have ${hashtags.length}).`);
+      else if (hashtags.length > 5) warnings.push(`${hashtags.length} hashtags. Instagram limits captions to 5 since December 2025; keep the 3–5 most specific.`);
       if (mentions.length > 20) errors.push('Instagram allows 20 @mentions per caption.');
       if (links.length) warnings.push('Links in Instagram captions are not clickable. Say "link in bio" or use a story link sticker.');
       if (images.some((m) => m.mime !== 'image/jpeg')) tips.push('Non-JPEG images get converted to JPEG before upload (needs ffmpeg).');
@@ -88,7 +91,7 @@ export function lintPost({ platform, body = '', media = [], options = {}, format
       break;
     case 'linkedin':
       if (hashtags.length > 5) warnings.push('LinkedIn: keep it to 3–5 hashtags.');
-      if (links.length) tips.push('LinkedIn tends to limit posts with outbound links. Put the link in options.first_comment instead.');
+      if (links.length) tips.push('LinkedIn tends to limit posts with outbound links. Put the link in the first comment instead.');
       if (videos.length > 1) errors.push('LinkedIn takes one video per post.');
       break;
     case 'tiktok':
@@ -127,7 +130,7 @@ export function lintPost({ platform, body = '', media = [], options = {}, format
       if (title.length > 100) errors.push(`Pinterest titles max out at 100 characters (first line or options.title is ${title.length}).`);
       if (accountId && !options.board_id && !acctMeta.board_id) errors.push('Pick a board for this Pinterest account on the Accounts page.');
       if (images.length > 1 && videos.length) errors.push('A Pinterest pin is either a video or up to 5 images.');
-      if (!options.link) tips.push('Pins with a link (options.link) drive clicks to your site; that is what Pinterest is best at.');
+      if (!options.link) tips.push('Pins with a link drive clicks to your site; that is what Pinterest is best at.');
       tips.push('Vertical 2:3 images (1000×1500) get the most room in the feed.');
       break;
     }

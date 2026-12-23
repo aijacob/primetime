@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+export const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 export const HOME = path.resolve(process.env.PRIMETIME_HOME || path.join(os.homedir(), '.primetime'));
 
 // Minimal .env loader: ~/.primetime/.env first, then ./.env. Real env vars always win.
@@ -25,6 +26,7 @@ export const paths = {
   key: path.join(HOME, 'secret.key'),
   media: path.join(HOME, 'media'),
   browserProfile: path.join(HOME, 'chrome-profile'),
+  backups: path.join(HOME, 'backups'),
   env: path.join(HOME, '.env'),
 };
 
@@ -45,7 +47,7 @@ export const config = {
   get metaGraphVersion() { return process.env.META_GRAPH_VERSION || 'v27.0'; },
   get linkedinVersion() { return process.env.LINKEDIN_VERSION || '202605'; },
   get xMaxChars() { return num(process.env.X_MAX_CHARS, 280); },
-  get anthropicModel() { return process.env.PRIMETIME_AI_MODEL || 'claude-sonnet-5-5'; },
+  get anthropicModel() { return process.env.PRIMETIME_AI_MODEL || 'claude-sonnet-5-6'; },
   // Only trust X-Forwarded-For when a reverse proxy you control sits in front.
   // '1' = a reverse proxy you control (Caddy, nginx) sets X-Forwarded-For; 'cloudflare' = Cloudflare sits in front.
   get trustProxy() { const v = process.env.PRIMETIME_TRUST_PROXY; return v === '1' || v === 'cloudflare' ? v : false; },

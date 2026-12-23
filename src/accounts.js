@@ -4,7 +4,7 @@ import { id, nowIso, parseJson, log } from './util.js';
 import { config } from './config.js';
 import { DEFAULT_CADENCE, DEFAULT_GAP } from './platforms/specs.js';
 import { driverFor } from './platforms/index.js';
-import { isValidTz } from './time.js';
+import { isValidTz, readActiveHours } from './time.js';
 
 export function ensureDefaultProject() {
   let p = get('SELECT * FROM projects ORDER BY created_at LIMIT 1');
@@ -16,11 +16,34 @@ export function ensureDefaultProject() {
   return p;
 }
 
-export function listProjects() { return all('SELECT * FROM projects ORDER BY created_at'); }
-export function getProject(pid) { return get('SELECT * FROM projects WHERE id = ? OR name = ? COLLATE NOCASE', pid, pid) || null; }
+const shapeProject = (p) => p && ({ ...p, quiet_dates: parseJson(p.quiet_dates, []), autopilot: parseJson(p.autopilot, null) });
+export function listProjects() { return all('SELECT * FROM projects ORDER BY created_at').map(shapeProject); }
+export function getProject(pid) { return shapeProject(get('SELECT * FROM projects WHERE id = ? OR name = ? COLLATE NOCASE', pid, pid)) || null; }
+
+/** Dates when nothing goes out: [{ from: "2027-02-10", to: "2027-02-12", reason }] in the brand's time zone. */
+export function cleanQuietDates(list) {
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  return [].concat(list || []).map((q) => {
+    const from = String(q.from || '').trim(), to = String(q.to || q.from || '').trim();
+    if (!day.test(from) || !day.test(to) || isNaN(new Date(from)) || isNaN(new Date(to))) throw new Error('Quiet dates look like 2026-12-31.');
+    if (to < from) throw new Error(`Quiet dates end before they start: ${from} to ${to}.`);
+    return { from, to, reason: String(q.reason || '').slice(0, 80) };
+  }).sort((a, b) => a.from.localeCompare(b.from)).slice(0, 60);
+}
+export const quietOn = (list, date) => (list || []).find((q) => date >= q.from && date <= q.to) || null;
+
+/** Remove an empty brand. Move or remove its accounts first. */
+export function deleteProject(pid) {
+  if (get('SELECT COUNT(*) n FROM projects').n < 2) throw new Error('Keep at least one brand.');
+  if (get('SELECT COUNT(*) n FROM accounts WHERE project_id = ?', pid).n) throw new Error('This brand still has accounts. Move them to another brand or remove them first.');
+  run('DELETE FROM feeds WHERE project_id = ?', pid);
+  run('DELETE FROM projects WHERE id = ?', pid);
+}
 
 export function createProject({ name, timezone, require_approval = false, voice, notes }) {
   if (timezone && !isValidTz(timezone)) throw new Error(`Unknown time zone: ${timezone}`);
+  if (!String(name || '').trim()) throw new Error('Give the brand a name.');
+  if (getProject(name)) throw new Error(`There is already a brand called ${name}.`);
   const pid = id('p_');
   run('INSERT INTO projects(id, name, timezone, require_approval, voice, notes, created_at) VALUES(?,?,?,?,?,?,?)', pid, name, timezone || config.defaultTz, require_approval ? 1 : 0, voice, notes, nowIso());
   return getProject(pid);
@@ -28,10 +51,11 @@ export function createProject({ name, timezone, require_approval = false, voice,
 
 export function updateProject(pid, patch) {
   const p = getProject(pid);
-  if (!p) throw new Error('Project not found');
+  if (!p) throw new Error('Brand not found');
   if (patch.timezone && !isValidTz(patch.timezone)) throw new Error(`Unknown time zone: ${patch.timezone}`);
   const next = { ...p, ...patch };
-  run('UPDATE projects SET name=?, timezone=?, require_approval=?, voice=?, notes=? WHERE id=?', next.name, next.timezone, next.require_approval ? 1 : 0, next.voice, next.notes, p.id);
+  if (!String(next.name || '').trim()) throw new Error('Give the brand a name.');
+  run('UPDATE projects SET name=?, timezone=?, require_approval=?, voice=?, notes=?, quiet_dates=?, utm_domains=? WHERE id=?', String(next.name).trim().slice(0, 80), next.timezone, next.require_approval ? 1 : 0, next.voice, next.notes, JSON.stringify(cleanQuietDates(next.quiet_dates)), next.utm_domains ? String(next.utm_domains).slice(0, 500) : null, p.id);
   return getProject(p.id);
 }
 
@@ -97,7 +121,12 @@ export function updateAccount(aid, patch) {
   const a = get('SELECT * FROM accounts WHERE id = ?', aid);
   if (!a) throw new Error('Account not found');
   if (patch.audience_tz && !isValidTz(patch.audience_tz)) throw new Error(`Unknown time zone: ${patch.audience_tz}`);
-  if (patch.active_hours && !/^\d{1,2}\s*-\s*\d{1,2}$/.test(patch.active_hours)) throw new Error('active_hours looks like "8-23"');
+  if ('active_hours' in patch && !readActiveHours(patch.active_hours)) throw new Error('Active hours look like "8-23", or "20-2" to run past midnight.');
+  const number = (k, lo, hi, what) => { if (!(k in patch)) return; const v = Number(patch[k]); if (patch[k] === '' || !Number.isFinite(v) || v < lo || v > hi) throw new Error(what); patch = { ...patch, [k]: v }; };
+  number('cadence_per_day', 0.03, 48, 'Posts a day must be between 0.03 (about one a month) and 48.');
+  number('min_gap_minutes', 0, 43200, 'The minimum gap must be between 0 and 30 days.');
+  if ('status' in patch && !['active', 'paused'].includes(patch.status)) throw new Error('status is "active" or "paused"');
+  if ('project_id' in patch && !get('SELECT id FROM projects WHERE id = ?', patch.project_id)) throw new Error('Unknown brand.');
   if (patch.driver && !['api', 'browser'].includes(patch.driver)) throw new Error('driver is "api" or "browser"');
   for (const k of EDITABLE) if (k in patch) run(`UPDATE accounts SET ${k} = ? WHERE id = ?`, patch[k] === '' ? null : patch[k], aid);
   if (patch.meta) run('UPDATE accounts SET meta = ? WHERE id = ?', JSON.stringify({ ...parseJson(a.meta, {}), ...patch.meta }), aid);
@@ -118,10 +147,17 @@ export function markReauth(aid, message) {
   event('error', 'account.reauth', message, { account_id: aid });
 }
 
+const refreshing = new Map();
 /** Refresh the token if it expires within `withinMs`. Returns the account with fresh creds. */
-export async function ensureFresh(account, withinMs = 10 * 60e3) {
+export function ensureFresh(account, withinMs = 10 * 60e3) {
+  // Refresh tokens are often single-use, so posts going out together must share one refresh.
+  if (!refreshing.has(account.id)) refreshing.set(account.id, refreshNow(account, withinMs).finally(() => refreshing.delete(account.id)));
+  return refreshing.get(account.id);
+}
+async function refreshNow(account, withinMs) {
   const driver = driverFor(account.platform);
   if (!driver.refresh || !account.token_expires_at) return account;
+  account = getAccount(account.id, true) || account; // someone may have refreshed it since the caller read it
   if (new Date(account.token_expires_at).getTime() - Date.now() > withinMs) return account;
   try {
     const r = await driver.refresh(account.creds, account);
@@ -130,7 +166,9 @@ export async function ensureFresh(account, withinMs = 10 * 60e3) {
     log('info', `refreshed token for ${account.platform}:${account.handle}`);
     return getAccount(account.id, true);
   } catch (e) {
-    if (new Date(account.token_expires_at).getTime() < Date.now()) markReauth(account.id, `Token expired and refresh failed: ${e.message}`);
+    // Only a clear "no" from the platform means the sign-in is dead. A dropped connection is just a retry.
+    const refused = e.auth || (e.status >= 400 && e.status < 500 && e.status !== 429 && e.status !== 408);
+    if (refused && new Date(account.token_expires_at).getTime() < Date.now()) { markReauth(account.id, `Token expired and refresh failed: ${e.message}`); e.auth = true; }
     throw e;
   }
 }

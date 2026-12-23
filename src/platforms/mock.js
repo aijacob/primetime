@@ -18,6 +18,7 @@ export default {
     published.push({ body, media: media.map((m) => m.id), target: target.id });
     return { externalId, url: `https://example.test/${externalId}` };
   },
+  stats: async () => 1200,
   async metrics({ target }) {
     const h = new Date(target.published_at).getUTCHours();
     return { views: 100 + h * 10, likes: 5 + h, comments: 1, shares: 0 };

@@ -4,9 +4,9 @@
 import { getSetting, setSetting, get } from './db.js';
 import { appCred } from './secrets.js';
 import { SPECS } from './platforms/specs.js';
-import { http } from './util.js';
-import { lintPost, lengthFor } from './lint.js';
-import { getMedia, readBytes, assertPublicUrl } from './media.js';
+import { http, splitThread } from './util.js';
+import { lintPost, lengthFor, THREADABLE } from './lint.js';
+import { getMedia, readBytes, safeText } from './media.js';
 import { listAccounts } from './accounts.js';
 import { accountInsights } from './analytics.js';
 import { rateLimit } from './auth.js';
@@ -14,7 +14,7 @@ import { SKILLS } from './skills.js';
 
 export function aiConfig() {
   const provider = getSetting('ai_provider', process.env.PRIMETIME_AI_PROVIDER || (appCred('ANTHROPIC_API_KEY') ? 'anthropic' : appCred('OPENAI_API_KEY') ? 'openai' : 'anthropic'));
-  const model = getSetting('ai_model', null) || process.env.PRIMETIME_AI_MODEL || (provider === 'anthropic' ? 'claude-sonnet-5-5' : 'gpt-5-mini');
+  const model = getSetting('ai_model', null) || process.env.PRIMETIME_AI_MODEL || (provider === 'anthropic' ? 'claude-sonnet-5-6' : 'gpt-5-mini');
   const baseUrl = (getSetting('ai_base_url', null) || process.env.PRIMETIME_AI_BASE_URL || (provider === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1')).replace(/\/$/, '');
   const key = provider === 'anthropic' ? appCred('ANTHROPIC_API_KEY') : appCred('OPENAI_API_KEY');
   const local = /localhost|127\.0\.0\.1/.test(baseUrl);
@@ -103,7 +103,8 @@ ${extra}`.trim();
 /** Ask for a shorter version when a draft breaks a platform limit. */
 async function fitToLimit(platform, text, ctx) {
   const max = SPECS[platform].maxChars();
-  if (lengthFor(platform, text) <= max) return text;
+  const longest = Math.max(...(THREADABLE.includes(platform) ? splitThread(text) : [text]).map((t) => lengthFor(platform, t)));
+  if (longest <= max) return text;
   const out = await complete({ system: systemFor(ctx), prompt: `Shorten this ${SPECS[platform].name} post to under ${Math.floor(max * 0.9)} characters. Keep the hook and the point. Return only the post text.\n\n${text}`, maxTokens: 1200 });
   return out.trim();
 }
@@ -117,17 +118,26 @@ export async function runSkill(skillName, input = {}, { userId } = {}) {
   }
   const platforms = [].concat(input.platforms || []).filter((p) => SPECS[p]);
   const ctx = await writingContext({ platforms, accountIds: input.accounts || [], project: input.project });
-  return skill.run(input, { ctx, complete, system: (extra) => systemFor(ctx, extra), parse: parseJsonLoose, fitToLimit, lintPost, fetchSource, imageOf });
+  const out = await skill.run(input, { ctx, complete, system: (extra) => systemFor(ctx, extra), parse: parseJsonLoose, fitToLimit, lintPost, fetchSource, imageOf });
+  return String(input.text || '').includes('—') ? out : tidy(out);
+}
+
+/** Models slip em dashes in even when told not to. */
+function tidy(v) {
+  if (typeof v === 'string') return v.replace(/[ \t]*—[ \t]*/g, ', ').replace(/^, /gm, '');
+  if (Array.isArray(v)) return v.map(tidy);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, tidy(x)]));
+  return v;
 }
 
 async function fetchSource(url) {
-  await assertPublicUrl(url);
-  const res = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { 'user-agent': 'primetime/0.2' } });
-  if (!res.ok) throw new Error(`Couldn't read ${url} (HTTP ${res.status})`);
-  const html = await res.text();
-  const text = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<nav[\s\S]*?<\/nav>|<footer[\s\S]*?<\/footer>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+  const text = htmlToText(await safeText(url));
   return text.slice(0, 20000);
+}
+
+export function htmlToText(html) {
+  return html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<nav[\s\S]*?<\/nav>|<footer[\s\S]*?<\/footer>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
 }
 
 function imageOf(mediaId) {
@@ -139,7 +149,7 @@ function imageOf(mediaId) {
 }
 
 /** Kept for the GitHub release feed: per-platform copy from a brief. */
-export async function adaptCopy({ brief, platforms, voice, link }) {
-  const r = await runSkill('captions', { brief: `${brief}${link ? `\nLink: ${link}` : ''}`, platforms, voice });
+export async function adaptCopy({ brief, platforms, project, link }) {
+  const r = await runSkill('captions', { brief, link, platforms, project });
   return r.variants;
 }

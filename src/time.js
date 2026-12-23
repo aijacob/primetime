@@ -71,8 +71,13 @@ export function parseWhen(input, tz, now = new Date()) {
     const d = new Date(String(input).trim());
     return isNaN(d) ? null : d;
   }
-  m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ t](\d{1,2}):(\d{2}))?$/);
-  if (m) return zonedToUtc(+m[1], +m[2], +m[3], m[4] ? +m[4] : 9, m[5] ? +m[5] : 0, tz);
+  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ t](\d{1,2}):(\d{2})(?::\d{2}(?:\.\d+)?)?)?$/);
+  if (m) {
+    const [y, mo, d, h, mi] = [+m[1], +m[2], +m[3], m[4] ? +m[4] : 9, m[5] ? +m[5] : 0];
+    const real = new Date(Date.UTC(y, mo - 1, d));
+    if (h > 23 || mi > 59 || real.getUTCMonth() !== mo - 1 || real.getUTCDate() !== d) return null; // 31 February, 27:00
+    return zonedToUtc(y, mo, d, h, mi, tz);
+  }
   m = s.match(/^(today|tomorrow)(?:\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?$/);
   if (m) {
     const p = zonedParts(now, tz);
@@ -92,8 +97,12 @@ export function fmtLocal(date, tz) {
   return new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'short', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d) + ` (${tz})`;
 }
 
-export function parseActiveHours(spec) {
-  const m = String(spec || '7-23').match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
-  if (!m) return [7, 23];
-  return [Math.min(23, +m[1]), Math.min(24, +m[2])];
+/** "7-23" → [7, 23]. "20-2" runs past midnight → [20, 26]. Returns null when it makes no sense. */
+export function readActiveHours(spec) {
+  const m = String(spec ?? '').match(/^\s*(\d{1,2})\s*-\s*(\d{1,2})\s*$/);
+  if (!m || +m[1] > 23 || +m[2] > 24 || +m[1] === +m[2]) return null;
+  return [+m[1], +m[2] > +m[1] ? +m[2] : +m[2] + 24];
 }
+export const parseActiveHours = (spec) => readActiveHours(spec) || [7, 23];
+
+export const localDate = (date, tz) => { const p = zonedParts(date, tz); return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`; };

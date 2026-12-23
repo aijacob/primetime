@@ -1,9 +1,9 @@
 # Connecting Claude
 
-primetime exposes 23 tools and 10 writing prompts over MCP.
+primetime exposes 29 tools and 11 writing prompts over MCP.
 
-- **Tools**: list accounts, best times, insights, `get_caption_context` (brand voice, limits and what has worked, for writing), `suggest_hashtags` (from your own results), lint, upload media, media library, schedule one post or a whole calendar, list, edit, reschedule, approve, cancel, publish now, mark published, record metrics, campaign results, configure accounts, queue runway, and `ai_write` (primetime's own AI, if you set one up).
-- **Prompts** (show up in Claude's prompt menu): captions, hooks, hashtags, rewrite, translate, repurpose, carousel, video script, thread, review.
+- **Tools**: `content_plan` (your pillars, what each account still needs, quiet days), set pillars, quiet days, pause everything, follower growth, performance report, list accounts, best times, insights, `get_caption_context` (brand voice, limits and what has worked, for writing), `suggest_hashtags` (from your own results), lint, upload media, media library, schedule one post or a whole calendar, list, edit, reschedule, approve, cancel, publish now, mark published, record metrics, campaign results, configure accounts, queue runway, and `ai_write` (primetime's own AI, if you set one up).
+- **Prompts** (show up in Claude's prompt menu): plan (fill the queue from your pillars), captions, hooks, hashtags, rewrite, translate, repurpose, carousel, video script, thread, review.
 - Every tool is marked read-only or destructive, and runs with **your role**: viewers and read-only keys only see read tools; editors' posts wait for approval if your workspace says so.
 
 ## Claude Code
@@ -52,7 +52,7 @@ Settings → Developer → Edit config, then add:
 ```
 You manage my social media through the primetime connector.
 
-Before planning: call list_accounts, then get_insights and get_caption_context for the accounts involved, and list_posts for what is already scheduled. Base timing, formats, caption length and hashtags on those insights, not generic advice.
+Before planning: call content_plan for my pillars and what each account still needs, then get_insights and get_caption_context for the accounts involved, and list_posts for what is already scheduled. Base timing, formats, caption length and hashtags on those insights, not generic advice.
 
 Writing: native copy per platform via `overrides` (never the same caption everywhere). Hook in the first line. Instagram/TikTok need media from me; never invent media. Links go in options.first_comment on LinkedIn/Instagram, or a "---" follow-up on X/Threads. 3–5 specific hashtags on Instagram/TikTok, up to 3 on LinkedIn, at most 1 on X. My voice: plain and specific, no hype words, no em dashes.
 

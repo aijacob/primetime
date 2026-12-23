@@ -93,7 +93,7 @@ export const SPECS = {
   },
   bluesky: {
     name: 'Bluesky', color: '#1185fe', maxChars: () => 300, maxImages: 4, maxVideos: 0, mixedMedia: false,
-    formats: ['text', 'image'], signal: 'replies and reposts', countGraphemes: true,
+    formats: ['text', 'image', 'thread'], signal: 'replies and reposts', countGraphemes: true,
     weights: { likes: 1, comments: 3, shares: 3, saves: 1, clicks: 1 },
   },
   pinterest: {

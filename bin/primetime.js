@@ -67,6 +67,8 @@ const HELP = `primetime ${(await import('node:fs')).readFileSync(new URL('../pac
   primetime autostart                run in the background from sign-in (Windows) [--before-login] [--allow-sleep] [--off]
                                      (prints launchd/systemd setup on macOS/Linux)
   primetime stop | restart           stop or restart the background primetime (Windows)
+  primetime pause [reason] | resume  stop everything from going out, and start again
+  primetime report [--brand x] [--days 30] [--out file.html]  printable results report
   primetime backup                   copy the database and its key [--dir path] [--keep 14] [--media]
   primetime restore --from <folder>  put a backup back (stop primetime first) [--media]
   primetime doctor                   check the setup
@@ -141,6 +143,8 @@ Next: ${/localhost/.test(config.publicUrl) ? `primetime start   then sign in at 
         try { const db = await import('../src/db.js'); if (worker) db.setSetting('worker_heartbeat', null); db.closeDb(); } catch { /* exiting anyway */ }
         process.exit(0);
       };
+      // A bug in one request or job must never take the scheduler down with it.
+      process.on('unhandledRejection', (e) => console.error('unhandled:', e?.stack || e));
       process.on('SIGINT', stop); process.on('SIGTERM', stop);
       return;
     }
@@ -324,27 +328,31 @@ WantedBy=default.target`);
     }
 
     case 'backup': {
-      // A consistent copy of the database (safe while primetime runs), plus the key that decrypts its tokens.
-      const fs = await import('node:fs');
+      const { backupNow } = await import('../src/backup.js');
       const path = await import('node:path');
-      const { getDb } = await import('../src/db.js');
-      const dir = path.resolve(typeof flags.dir === 'string' ? flags.dir : path.join(paths.home, 'backups'));
       const keep = Math.max(1, Number(flags.keep) || 14);
-      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-      const out = path.join(dir, `primetime-${stamp}`);
-      fs.mkdirSync(out, { recursive: true, mode: 0o700 });
-      fs.chmodSync(out, 0o700);
-      getDb().exec(`VACUUM INTO '${path.join(out, 'primetime.db').replace(/'/g, "''")}'`);
-      if (fs.existsSync(paths.key)) fs.copyFileSync(paths.key, path.join(out, 'secret.key'));
-      else if (process.env.PRIMETIME_SECRET) console.log('note: your key comes from PRIMETIME_SECRET, so keep that value somewhere safe too.');
-      if (fs.existsSync(paths.env)) fs.copyFileSync(paths.env, path.join(out, '.env'));
-      if (flags.media && fs.existsSync(paths.media)) fs.cpSync(paths.media, path.join(out, 'media'), { recursive: true });
-      for (const f of fs.readdirSync(out)) if (f !== 'media') fs.chmodSync(path.join(out, f), 0o600);
-      const old = fs.readdirSync(dir).filter((d) => /^primetime-\d{8}-\d{6}$/.test(d)).sort().reverse().slice(keep);
-      for (const d of old) fs.rmSync(path.join(dir, d), { recursive: true, force: true });
-      const mb = (fs.statSync(path.join(out, 'primetime.db')).size / 1048576).toFixed(1);
-      console.log(`backup written to ${out} (${mb} MB database${flags.media ? ' + media' : ''}); keeping the newest ${keep}${old.length ? `, removed ${old.length} older` : ''}`);
+      const b = backupNow({ dir: typeof flags.dir === 'string' ? path.resolve(flags.dir) : undefined, keep, media: !!flags.media });
+      if (process.env.PRIMETIME_SECRET) console.log('note: your key comes from PRIMETIME_SECRET, so keep that value somewhere safe too.');
+      console.log(`backup written to ${b.path} (${b.mb} MB database${flags.media ? ' + media' : ''}); keeping the newest ${keep}${b.removed ? `, removed ${b.removed} older` : ''}`);
       console.log('To restore: stop primetime, then run: primetime restore --from <that folder>');
+      return;
+    }
+
+    case 'pause': case 'resume': {
+      const { setPaused } = await import('../src/service.js');
+      setPaused(cmd === 'pause', { reason: pos.join(' ') });
+      console.log(cmd === 'pause' ? 'Nothing goes out until you run: primetime resume' : 'Publishing is back on. Posts that are too late get a new slot.');
+      return;
+    }
+
+    case 'report': {
+      const fs = await import('node:fs');
+      const { buildReport, reportHtml } = await import('../src/report.js');
+      const { getProject } = await import('../src/accounts.js');
+      const r = buildReport({ project_id: typeof flags.brand === 'string' ? getProject(flags.brand)?.id : undefined, days: flags.days });
+      const file = typeof flags.out === 'string' ? flags.out : `report-${r.to.slice(0, 10)}.html`;
+      fs.writeFileSync(file, reportHtml(r));
+      console.log(`${r.brand}: ${r.totals.posts} posts, ${r.totals.views} views in ${r.days} days. Written to ${file} (open it and print to PDF).`);
       return;
     }
 

@@ -2,8 +2,7 @@
 // api-sandbox.pinterest.com while your app is in trial.
 import { http, PlatformError, sleep } from '../util.js';
 import { requireCred } from '../secrets.js';
-import { readBytes, publicUrl } from '../media.js';
-import { config } from '../config.js';
+import { readBytes, hostedUrl } from '../media.js';
 
 const API = () => (process.env.PINTEREST_SANDBOX === '1' ? 'https://api-sandbox.pinterest.com/v5' : 'https://api.pinterest.com/v5');
 const SCOPES = ['user_accounts:read', 'boards:read', 'boards:write', 'pins:read', 'pins:write'];
@@ -41,8 +40,6 @@ async function refresh(creds) {
   return { credentials: { access_token: t.access_token, refresh_token: t.refresh_token || creds.refresh_token }, token_expires_at: new Date(Date.now() + t.expires_in * 1000).toISOString() };
 }
 
-const remoteUrl = (m) => (m.source_url && /^https?:/.test(m.source_url) ? m.source_url : !/localhost|127\.0\.0\.1/.test(config.publicUrl) ? publicUrl(m) : null);
-
 async function uploadVideo(token, m) {
   const reg = (await http(`${API()}/media`, { method: 'POST', headers: H(token), json: { media_type: 'video' } })).data;
   const fd = new FormData();
@@ -66,17 +63,18 @@ async function publish({ account, creds, body, options, media }) {
   const video = media.find((m) => m.kind === 'video');
   let media_source;
   if (video) {
-    const cover = images[0] ? remoteUrl(images[0]) : null;
+    const cover = images[0] ? hostedUrl(images[0]) : null;
     media_source = { source_type: 'video_id', media_id: await uploadVideo(token, video), ...(cover ? { cover_image_url: cover } : { cover_image_key_frame_time: 1 }) };
   } else if (images.length > 1) {
-    const items = images.slice(0, 5).map((m) => ({ url: remoteUrl(m), title: undefined }));
+    const items = images.slice(0, 5).map((m) => ({ url: hostedUrl(m), title: undefined }));
     if (items.some((i) => !i.url)) throw new PlatformError('Pinterest carousels load images from URLs. Set PRIMETIME_PUBLIC_URL or use hosted images.');
     media_source = { source_type: 'multiple_image_urls', items };
   } else if (images.length === 1) {
     const m = images[0];
     media_source = ['image/jpeg', 'image/png'].includes(m.mime)
       ? { source_type: 'image_base64', content_type: m.mime, data: readBytes(m).toString('base64') }
-      : { source_type: 'image_url', url: remoteUrl(m) };
+      : { source_type: 'image_url', url: hostedUrl(m) };
+    if (media_source.source_type === 'image_url' && !media_source.url) throw new PlatformError(`Pinterest takes JPEG or PNG uploads; ${m.filename} is ${m.mime}. Convert it, or set PRIMETIME_PUBLIC_URL.`);
   } else throw new PlatformError('Pinterest needs an image or video.');
   const lines = body.split('\n');
   const title = (options.title || lines[0] || '').slice(0, 100);
@@ -93,4 +91,6 @@ async function metrics({ creds, target }) {
   return { views: s.IMPRESSION, saves: s.SAVE, clicks: (s.PIN_CLICK || 0) + (s.OUTBOUND_CLICK || 0), comments: s.TOTAL_COMMENTS, likes: s.TOTAL_REACTIONS, raw: s };
 }
 
-export default { id: 'pinterest', oauth, refresh, publish, metrics };
+const stats = async ({ creds }) => (await http(`${API()}/user_account`, { headers: H(creds.access_token) })).data.follower_count;
+
+export default { id: 'pinterest', oauth, refresh, publish, metrics, stats };

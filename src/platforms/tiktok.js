@@ -1,7 +1,6 @@
 import { http, PlatformError, sleep } from '../util.js';
 import { requireCred } from '../secrets.js';
-import { config } from '../config.js';
-import { readBytes, publicUrl } from '../media.js';
+import { readBytes, hostedUrl } from '../media.js';
 
 const API = 'https://open.tiktokapis.com/v2';
 const SCOPES = ['user.info.basic', 'video.publish', 'video.upload', 'video.list'];
@@ -43,6 +42,13 @@ async function refresh(creds) {
   return { credentials: a.credentials, token_expires_at: a.token_expires_at };
 }
 
+/** Never quietly post privately: unaudited TikTok apps only get SELF_ONLY, and that is not what a scheduled post is for. */
+function privacy(levels, options) {
+  const wanted = options.privacy_level || 'PUBLIC_TO_EVERYONE';
+  if (!levels.length || levels.includes(wanted)) return wanted;
+  throw new PlatformError(`TikTok doesn't allow ${wanted} posts for this app or account (allowed: ${levels.join(', ')}). Until your TikTok app passes its audit, use "Send to my TikTok inbox", or set options.privacy_level to one of those.`, { attention: true });
+}
+
 function apiErr(data, commit) {
   const code = data?.error?.code;
   if (code && code !== 'ok') {
@@ -79,9 +85,7 @@ async function publish({ creds, body, options, media }) {
     } else {
       const ci = (await http(`${API}/post/publish/creator_info/query/`, { method: 'POST', headers: H(token), json: {} })).data;
       apiErr(ci);
-      const levels = ci.data?.privacy_level_options || [];
-      const wanted = options.privacy_level || 'PUBLIC_TO_EVERYONE';
-      const privacy_level = levels.includes(wanted) ? wanted : levels.includes('SELF_ONLY') ? 'SELF_ONLY' : levels[0];
+      const privacy_level = privacy(ci.data?.privacy_level_options || [], options);
       if (ci.data?.max_video_post_duration_sec && m.duration > ci.data.max_video_post_duration_sec) {
         throw new PlatformError(`Video is ${Math.round(m.duration)}s; this TikTok account allows ${ci.data.max_video_post_duration_sec}s.`);
       }
@@ -105,16 +109,14 @@ async function publish({ creds, body, options, media }) {
       });
     }
   } else if (images.length) {
-    if (/localhost|127\.0\.0\.1/.test(config.publicUrl)) throw new PlatformError('TikTok photo posts pull images from a public URL on a domain you verified with TikTok. Set PRIMETIME_PUBLIC_URL and verify it in the TikTok developer portal.');
+    if (images.some((m) => !hostedUrl(m))) throw new PlatformError('TikTok photo posts pull images from a public URL on a domain you verified with TikTok. Set PRIMETIME_PUBLIC_URL and verify it in the TikTok developer portal.');
     const ci = mode === 'inbox' ? null : (await http(`${API}/post/publish/creator_info/query/`, { method: 'POST', headers: H(token), json: {} })).data;
-    const levels = ci?.data?.privacy_level_options || [];
-    const wanted = options.privacy_level || 'PUBLIC_TO_EVERYONE';
     const payload = {
       post_info: { title: (options.title || body.split('\n')[0]).slice(0, 90), description: body.slice(0, 4000), auto_add_music: options.auto_add_music !== false },
-      source_info: { source: 'PULL_FROM_URL', photo_cover_index: 0, photo_images: images.slice(0, 35).map((m) => (m.source_url && /^https?:/.test(m.source_url) ? m.source_url : publicUrl(m))) },
+      source_info: { source: 'PULL_FROM_URL', photo_cover_index: 0, photo_images: images.slice(0, 35).map(hostedUrl) },
       post_mode: mode === 'inbox' ? 'MEDIA_UPLOAD' : 'DIRECT_POST', media_type: 'PHOTO',
     };
-    if (mode !== 'inbox') payload.post_info.privacy_level = levels.includes(wanted) ? wanted : levels.includes('SELF_ONLY') ? 'SELF_ONLY' : levels[0];
+    if (mode !== 'inbox') payload.post_info.privacy_level = privacy(ci?.data?.privacy_level_options || [], options);
     const init = (await http(`${API}/post/publish/content/init/`, { method: 'POST', headers: H(token), json: payload, commit: true })).data;
     apiErr(init, true);
     publishId = init.data.publish_id;
@@ -125,7 +127,8 @@ async function publish({ creds, body, options, media }) {
   // Wait for TikTok to finish processing (usually under a minute).
   for (let i = 0; i < 36; i++) {
     await sleep(5000);
-    const st = await status(token, publishId);
+    // The upload is already with TikTok. If a status check fails, keep checking; starting over would post twice.
+    const st = await status(token, publishId).catch(() => ({}));
     if (st.status === 'PUBLISH_COMPLETE' || st.status === 'SEND_TO_USER_INBOX') {
       const pid = st.publicaly_available_post_id?.[0];
       return { externalId: pid ? String(pid) : publishId, url: pid ? `https://www.tiktok.com/@/video/${pid}` : null, extra: { publish_id: publishId, inbox: st.status === 'SEND_TO_USER_INBOX' } };
@@ -156,4 +159,9 @@ async function metrics({ creds, target, updateTarget }) {
   return { views: v.view_count, likes: v.like_count, comments: v.comment_count, shares: v.share_count, raw: v };
 }
 
-export default { id: 'tiktok', oauth, refresh, publish, metrics };
+async function stats({ creds }) {
+  // Needs the user.info.stats scope; accounts connected without it just have no follower chart.
+  return (await http(`${API}/user/info/`, { headers: H(creds.access_token), query: { fields: 'follower_count' } })).data.data?.user?.follower_count;
+}
+
+export default { id: 'tiktok', oauth, refresh, publish, metrics, stats };

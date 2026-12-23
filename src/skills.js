@@ -5,7 +5,7 @@ import { SPECS } from './platforms/specs.js';
 const list = (xs) => [].concat(xs || []).filter(Boolean);
 const platNames = (ps) => list(ps).map((p) => SPECS[p]?.name || p).join(', ');
 
-const PLATFORM_CRAFT = `Platform craft:
+export const PLATFORM_CRAFT = `Platform craft:
 - Instagram: hook in the first 125 characters (that's all that shows), line breaks for rhythm, end with a save- or share-worthy line, 3-5 specific hashtags at the very end.
 - TikTok: caption is short and keyword-rich (TikTok search reads it), 3-5 hashtags, the video does the talking.
 - LinkedIn: first two lines must earn the "see more" click; short paragraphs; a real point of view; ask a specific question to earn comments; at most 3 hashtags; no links in the post (they go in the first comment).
@@ -43,6 +43,43 @@ Return JSON only: {"variants": {"<platform>": "<post text>"}, "notes": "<one sen
 ${PLATFORM_CRAFT}
 3. Run lint_post on each and fix every error.
 4. Show me the posts. Don't schedule until I say so.`,
+  },
+
+  plan: {
+    title: 'Plan posts from your pillars',
+    description: 'A batch of new posts spread over the brand\'s content pillars, avoiding what was said recently.',
+    args: [{ name: 'days', description: 'How many days to cover, default 14' }],
+    async run({ pillars, avoid = [], platforms, language }, { ctx, complete, system, parse, fitToLimit }) {
+      const slots = list(pillars);
+      const ps = list(platforms).length ? list(platforms) : Object.keys(ctx.platforms);
+      if (!slots.length) throw new Error('Add content pillars first.');
+      const out = parse(await complete({
+        system: system(PLATFORM_CRAFT),
+        prompt: `Write ${slots.length} new posts, one for each numbered slot. The notes under a pillar are the only facts you may use about the brand; if they don't support a claim, write an opinion, a question or a practical tip instead.
+${slots.map((p, i) => `${i + 1}. Pillar "${p.name}"${p.notes ? `. Notes: ${p.notes}` : ''}`).join('\n')}
+
+Every post needs its own angle, also when two slots share a pillar. Vary the openings and formats (tip, story, opinion, question, list, myth vs fact).
+${avoid.length ? `Already posted recently, don't repeat these ideas or openings:\n- ${avoid.slice(0, 40).join('\n- ')}\n` : ''}${language ? `Write in ${language}.\n` : ''}Write each post for: ${ps.join(', ')}, native to each platform.
+Return JSON only: {"posts": [{"slot": 1, "variants": {"<platform>": "<post text>"}}]}`,
+        maxTokens: Math.min(16000, 1200 + slots.length * ps.length * 450),
+      }));
+      const posts = [];
+      for (const [i, p] of list(out.posts).entries()) {
+        const slot = slots[(Number(p.slot) || i + 1) - 1] || slots[i];
+        if (!slot) continue;
+        const variants = {};
+        for (const pl of ps) if (typeof p.variants?.[pl] === 'string' && p.variants[pl].trim()) variants[pl] = await fitToLimit(pl, p.variants[pl].trim(), ctx);
+        if (Object.keys(variants).length) posts.push({ pillar: slot.name, variants });
+      }
+      if (!posts.length) throw new Error('The model returned nothing usable; try again.');
+      return { posts };
+    },
+    prompt: ({ days = '14' }) => `Fill my queue for the next ${days} days with primetime.
+1. Call content_plan: it has my pillars and their notes, how recent posts were spread, what each account still needs, quiet days and recent openings.
+2. Call get_caption_context for my voice, limits and what has worked.
+3. Write the missing posts, balanced across pillars by their share, one distinct idea each, native per platform. Use only facts from the pillar notes. Don't repeat recent openings. For Instagram, TikTok, YouTube and Pinterest, use list_media for a fitting file or tell me what to shoot.
+4. lint_post each and fix every error, then show me the plan as a table.
+5. On my yes, schedule_batch with when="queue" and the pillar set on each post.`,
   },
 
   hooks: {

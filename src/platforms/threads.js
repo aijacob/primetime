@@ -1,7 +1,6 @@
-import { http, PlatformError, sleep } from '../util.js';
+import { http, PlatformError, sleep, postChain, splitThread } from '../util.js';
 import { requireCred } from '../secrets.js';
-import { config } from '../config.js';
-import { publicUrl } from '../media.js';
+import { hostedUrl } from '../media.js';
 
 const T = 'https://graph.threads.net/v1.0';
 const SCOPES = ['threads_basic', 'threads_content_publish', 'threads_manage_insights', 'threads_manage_replies'];
@@ -34,9 +33,9 @@ async function refresh(creds) {
 }
 
 function mediaUrl(m) {
-  if (m.source_url && /^https?:/.test(m.source_url)) return m.source_url;
-  if (/localhost|127\.0\.0\.1/.test(config.publicUrl)) throw new PlatformError('Threads downloads media from a public URL. Set PRIMETIME_PUBLIC_URL (docs/public-url.md).');
-  return publicUrl(m);
+  const u = hostedUrl(m);
+  if (!u) throw new PlatformError('Threads downloads media from a public URL. Set PRIMETIME_PUBLIC_URL (docs/public-url.md).');
+  return u;
 }
 
 async function create(uid, token, params) {
@@ -70,16 +69,15 @@ async function publishOne(uid, token, text, media, replyTo, extra = {}) {
   return (await http(`${T}/${uid}/threads_publish`, { method: 'POST', form: { creation_id: id, access_token: token }, commit: true })).data.id;
 }
 
-async function publish({ account, creds, body, media, options = {} }) {
+async function publish({ account, creds, body, media, options = {}, progress }) {
   const token = creds.access_token;
   const extra = {};
   if (options.link && !media.length) extra.link_attachment = options.link;
   if (options.topic_tag) extra.topic_tag = String(options.topic_tag).replace(/[.&#]/g, '');
   // "---" on its own line splits a post into a chained thread
-  const parts = body.split(/\n-{3,}\n/).map((s) => s.trim()).filter(Boolean);
-  const first = await publishOne(account.external_id, token, parts[0] || '', media, null, extra);
-  let prev = first;
-  for (const p of parts.slice(1)) prev = await publishOne(account.external_id, token, p, [], prev);
+  const parts = splitThread(body).filter(Boolean);
+  if (!parts.length) parts.push('');
+  const [first] = await postChain(parts, progress, (text, prev, i) => publishOne(account.external_id, token, text, i ? [] : media, prev, i ? {} : extra));
   let url = null;
   try { url = (await http(`${T}/${first}`, { query: { fields: 'permalink', access_token: token } })).data.permalink; } catch { /* ignore */ }
   return { externalId: first, url };
@@ -91,8 +89,13 @@ async function metrics({ creds, target }) {
   return { views: v.views, likes: v.likes, comments: v.replies, shares: (v.reposts || 0) + (v.quotes || 0) + (v.shares || 0), raw: v };
 }
 
+async function stats({ account, creds }) {
+  const { data } = await http(`${T}/${account.external_id}/threads_insights`, { query: { metric: 'followers_count', access_token: creds.access_token } });
+  return data.data?.[0]?.total_value?.value;
+}
+
 export default {
-  id: 'threads', oauth, refresh, publish, metrics,
+  id: 'threads', oauth, refresh, publish, metrics, stats,
   manualTokenHelp: 'Paste a long-lived Threads access token (Threads API → User Token Generator in your Meta app).',
   async manualConnect({ token }) {
     const me = await profile(token);

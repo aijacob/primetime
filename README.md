@@ -6,17 +6,23 @@ Self-hosted social media autopilot. Queue weeks or months of posts once; primeti
 
 ![Guide view](docs/guide.png)
 
+![Calendar view](docs/calendar.png)
+
 ## What it does
 
 - **A queue that runs itself.** Each account has a cadence (posts a day; 0.5 means every other day), a minimum gap, active hours and an audience time zone. Drop posts in the queue and primetime deals them into the best open slots, in order, for as long as the queue lasts, and warns you when an account is running low.
 - **Peak hours learned from your own results.** Every weekday-hour slot has an estimate of how much better a post there does than the account's typical post. It starts from platform norms and learns from your published posts' views, saves, shares and replies, collected automatically at 1 hour, 1 day, 3 days and 7 days. Promising slots still get tried now and then (Thompson sampling), so the schedule keeps learning. Gulf workweeks are handled (UAE Mon–Fri, Saudi Sun–Thu).
-- **Analysis you can act on.** Per account: an hour-by-weekday map, which formats win, caption length, hashtags that keep showing up on strong posts, best and weakest posts, campaign results, and plain recommendations (or an AI-written review).
+- **Autopilot.** Describe what the brand talks about in a few pillars, with the facts it may use. When an account has fewer posts lined up than its cadence needs, primetime drafts the missing ones in your brand voice, balanced across the pillars, and holds them for your approval. Without an AI key, Claude can fill the queue from the same pillars.
+- **Calendar.** The whole month at a glance. Drag a post to another day and it keeps its time; click one to rewrite, move or cancel it. Quiet days (holidays, days of mourning) take no posts, and queued ones move out of the way.
+- **Several brands.** Each brand has its own accounts, voice, time zone, quiet days, autopilot and reports, with a switcher at the top of the menu.
+- **Analysis you can act on.** Per account: an hour-by-weekday map, which formats win, caption length, hashtags that keep showing up on strong posts, best and weakest posts, campaign results, follower growth, and plain recommendations (or an AI-written review). A monthly report you can print to PDF for a client, a CSV export, and an optional summary every Monday. Links to your own site get campaign tags, so your site analytics show which platform sent each visit.
 - **AI writing, grounded in your data.** Write for each platform from one brief, hooks, hashtags (mixing your proven tags with new ones), shorter/punchier/more professional rewrites, a call to action, grammar fixes, natural Arabic for a UAE audience, alt text from the image itself, and turning an article or link into a series. Every prompt carries your brand voice and what has actually worked on your accounts. Works with Claude or any OpenAI-compatible server (OpenAI, OpenRouter, a local Ollama).
 - **Live previews and checks.** See roughly how the post will look on each platform (including where "more" cuts it off), with hard limits (length, media rules, Reddit title and subreddit, X's weighted count, Threads emoji bytes, Bluesky graphemes, Pinterest titles) blocking the post and reach advice as warnings.
 - **Team and security.** Sign up by invite only, four roles (owner, admin, editor, viewer), editors' posts wait for approval, two-step sign-in with recovery codes, per-person API keys, session management, an audit log, rate limits and lockout, strict browser security headers, upload content checks and SSRF protection. Details: [docs/security.md](docs/security.md).
-- **Safe failure.** Network blips retry with backoff. If a publish call might have gone through, primetime stops and asks you instead of risking a double post. Posts that miss their window are re-slotted instead of going out hours late.
-- **Claude connection.** 23 MCP tools and 10 writing prompts for Claude Code, Claude Desktop and claude.ai projects, plus a Claude plugin with nine skills (plan a month, weekly review, captions, hooks, hashtags, repurposing, carousels, video scripts, Arabic localisation).
-- **Release posts from GitHub**, **media library** with alt text, **CSV import** of whole content calendars, **alerts** to Discord, Slack or ntfy (signed for generic webhooks), light and dark themes, and keyboard shortcuts (n new post, g guide, p posts, i insights, l library).
+- **Safe failure.** Network blips retry with backoff. If a publish call might have gone through, primetime stops and asks you instead of risking a double post. A thread that stops halfway carries on from the part that failed. Posts that miss their window are re-slotted instead of going out hours late. One button pauses every account at once, and the database is backed up daily.
+- **Claude connection.** 29 MCP tools and 11 writing prompts for Claude Code, Claude Desktop and claude.ai projects, plus a Claude plugin with nine skills (plan a month, weekly review, captions, hooks, hashtags, repurposing, carousels, video scripts, Arabic localisation).
+- **Articles and releases into posts**: watch your blog's feed (WordPress or any RSS/Atom) or a GitHub repository, and each new article or release is drafted for approval.
+- **Drafts** that survive a closed tab, **evergreen posts** that come back later in a different wording, **media library** with alt text, **CSV import** of whole content calendars, **alerts** to Discord, Slack or ntfy (signed for generic webhooks), light and dark themes, and keyboard shortcuts (n new post, g guide, c calendar, p posts, i insights, l library).
 
 ## Quick start (Windows)
 
@@ -42,7 +48,7 @@ macOS and Linux: `npm install && npm link && primetime init && primetime start`.
 | YouTube | Google OAuth | Shorts and videos | Views, likes, comments | Unaudited Google projects upload as private |
 | Pinterest | OAuth (API v5) | Image, carousel and video pins with links | Impressions, saves, clicks | Trial apps act only for you (that's enough) |
 | Reddit | OAuth | Text and link posts | Score, comments | New API access closed on 31 Oct 2026; use Chrome unless you already have it |
-| Bluesky | App password | Text, images, link cards | Likes, replies, reposts | None |
+| Bluesky | App password | Text, images, link cards, threads | Likes, replies, reposts | None |
 | Mastodon | Access token | Text, images, video, threads | Favourites, boosts, replies | None |
 | Telegram | Bot token | Text, photos, videos, albums | None (bots can't see views) | Add the bot as a channel admin |
 | Discord | Channel webhook | Text and files | None | One webhook per channel |
@@ -79,6 +85,8 @@ primetime best linkedin
 primetime insights
 primetime user list | add --email x --role editor | reset-password --email x --clear-2fa
 primetime apikey --email you@company.com --read
+primetime pause "reason" | resume                    (stop every account at once)
+primetime report --days 30
 primetime backup --keep 14 | restore --from <folder>
 primetime autostart --before-login | stop | restart     (Windows background running)
 primetime doctor
@@ -110,7 +118,7 @@ Each weekday-hour slot blends a prior (platform norms in the audience's time zon
 npm test
 ```
 
-50 tests: time zones and limits; the queue (cadence, gaps, order over a 30-post run); the optimizer learning a planted pattern; failure handling; **contract tests for every platform driver** against fake APIs that answer like the documented ones (call order, endpoints, headers, payloads, metrics parsing, error classification); sign-up by invite, roles, lockout, two-step sign-in with replay and recovery codes, sessions, CSRF and origin checks, forwarded-IP trust, the Windows background runner, upload type checks and SSRF blocking; MCP over HTTP and stdio including prompts and role-filtered tools; the claude.ai OAuth flow; AI writing with both providers; and the Chrome driver against a local page.
+82 tests: time zones and limits; the queue (cadence, gaps, order over a 30-post run); the optimizer learning a planted pattern; failure handling; **contract tests for every platform driver** against fake APIs that answer like the documented ones (call order, endpoints, headers, payloads, metrics parsing, error classification); sign-up by invite, roles, lockout, two-step sign-in with replay and recovery codes, sessions, CSRF and origin checks, forwarded-IP trust, the Windows background runner, upload type checks and SSRF blocking; MCP over HTTP and stdio including prompts and role-filtered tools; the claude.ai OAuth flow; AI writing with both providers; the Chrome driver against a local page; autopilot, feeds, reports, quiet days, pause, drafts and brands; and a regression test for every problem found in the v0.3 audit. CI runs them on Ubuntu and Windows with Node 22 and 24.
 
 ## License
 

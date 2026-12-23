@@ -7,9 +7,9 @@
 import { all, get, run, tx } from './db.js';
 import { priorScore } from './platforms/specs.js';
 import { observations } from './analytics.js';
-import { zonedParts, zonedToUtc, weekendDays, parseActiveHours, DAY_NAMES } from './time.js';
+import { zonedParts, zonedToUtc, weekendDays, parseActiveHours, localDate, DAY_NAMES } from './time.js';
 import { stdev, nowIso } from './util.js';
-import { listAccounts, getAccount } from './accounts.js';
+import { listAccounts, getAccount, getProject, quietOn } from './accounts.js';
 
 const PRIOR_N = 2;
 const PRIOR_SCALE = 0.8;
@@ -68,9 +68,9 @@ function minuteFor(accountId, y, m, d, h) {
   return [4, 9, 13, 17, 22, 26][x % 6];
 }
 
-function busyTimes(accountId, excludeTargetId) {
+function busyTimes(accountId, excludeTargetId, lookbackDays = 2) {
   return all(`SELECT scheduled_at, published_at FROM targets WHERE account_id = ? AND id IS NOT ? AND status IN ('scheduled','publishing','published')
-    AND COALESCE(published_at, scheduled_at) > ?`, accountId, excludeTargetId || null, new Date(Date.now() - 2 * 864e5).toISOString())
+    AND COALESCE(published_at, scheduled_at) > ?`, accountId, excludeTargetId || null, new Date(Date.now() - lookbackDays * 864e5).toISOString())
     .map((r) => new Date(r.published_at || r.scheduled_at).getTime());
 }
 
@@ -80,11 +80,14 @@ function daySlots(account, dayOffset, fromMs) {
   const [h0, h1] = parseActiveHours(account.active_hours);
   const base = zonedParts(new Date(fromMs + dayOffset * 864e5), tz);
   const out = [];
-  for (let h = h0; h < h1; h++) {
+  const project = getProject(account.project_id);
+  for (let i = h0; i < h1; i++) { // i runs past 24 when active hours cross midnight
+    const h = i % 24;
     const min = minuteFor(account.id, base.year, base.month, base.day, h);
-    const at = zonedToUtc(base.year, base.month, base.day, h, min, tz);
+    const at = zonedToUtc(base.year, base.month, base.day, i, min, tz);
     const lp = zonedParts(at, tz);
     if (lp.hour !== h) continue; // DST gap
+    if (project && quietOn(project.quiet_dates, localDate(at, project.timezone))) continue;
     out.push({ at, dow: lp.dow, hour: h, key: `${base.year}-${base.month}-${base.day}` });
   }
   return out;
@@ -116,8 +119,12 @@ export function bestTimes(account, { count = 5, days = 7, from = new Date(), exc
 
 /** Single best slot within a window, honouring gaps and the daily cadence. */
 export function pickBestSlot(account, { from = new Date(), withinHours = 72, excludeTargetId } = {}) {
-  const r = bestTimes(account, { count: 1, days: Math.max(1, Math.ceil(withinHours / 24)), from, excludeTargetId });
-  return r[0] ? new Date(r[0].at) : new Date(Math.max(from.getTime(), Date.now() + 15 * 60e3));
+  // Nothing free in the window (full days, quiet dates)? Look further out rather than ignoring the rules.
+  for (const days of [Math.max(1, Math.ceil(withinHours / 24)), 14, 60, 400]) {
+    const r = bestTimes(account, { count: 1, days, from, excludeTargetId });
+    if (r[0]) return new Date(r[0].at);
+  }
+  throw new Error(`No open slot for ${account.platform}:${account.handle} in the next year. Check its active hours, gap and quiet days.`);
 }
 
 /**
@@ -134,17 +141,23 @@ export function assignQueued({ accountId, horizonDays = 400 } = {}) {
       WHERE t.account_id = ? AND t.status = 'queued' ORDER BY p.priority DESC, t.created_at`, account.id);
     if (!queued.length) continue;
     const model = slotModel(account);
-    const busy = busyTimes(account.id);
+    const cadence = Math.max(0.03, account.cadence_per_day || 1);
+    const busy = busyTimes(account.id, null, Math.max(2, 1 / cadence + 1));
     const gap = (account.min_gap_minutes || 0) * 60e3;
-    const cadence = Math.max(0.05, account.cadence_per_day || 1);
-    let credit = 1 - Math.min(cadence, 1);
+    // For less than one post a day, start from how long ago the last one went out.
+    const past = busy.filter((b) => b <= Date.now());
+    const sinceLast = past.length ? (Date.now() - Math.max(...past)) / 864e5 : Infinity;
+    let credit = cadence >= 1 ? 0 : Math.min(1, sinceLast * cadence) - cadence;
     const fromMs = Date.now() + 10 * 60e3;
     const plan = [];
     for (let d = 0; d < horizonDays && plan.length < queued.length; d++) {
-      const slots = daySlots(account, d, fromMs).filter((s) => s.at.getTime() >= fromMs);
-      if (!slots.length) continue; // day already over: no credit carried, so tomorrow doesn't double up
+      const day = daySlots(account, d, fromMs);
+      const slots = day.filter((s) => s.at.getTime() >= fromMs);
+      if (!slots.length) continue; // day already over or quiet: no credit carried, so tomorrow doesn't double up
       credit = Math.min(credit + cadence, Math.max(1, cadence));
-      const existing = busy.filter((b) => b >= slots[0].at.getTime() - 3600e3 && b <= slots[slots.length - 1].at.getTime() + 3600e3).length;
+      // Count the whole day, including what already went out this morning.
+      const dayStart = day[0].at.getTime() - 3600e3;
+      const existing = busy.filter((b) => b >= dayStart && b < dayStart + 864e5).length;
       const room = Math.floor(credit + 1e-9) - existing;
       if (room <= 0) { credit = Math.max(0, credit - existing); continue; }
       const scored = slots.map((s) => ({ ...s, v: model.sample(s.dow, s.hour) })).sort((a, b) => b.v - a.v);
@@ -193,6 +206,13 @@ function resequence(accountId) {
   }
   if (order.length) return; // a not_before constraint can't be satisfied by re-dealing; leave as is
   tx(() => { for (const r of rows) if (next.get(r.id) !== r.scheduled_at) run('UPDATE targets SET scheduled_at = ? WHERE id = ?', next.get(r.id), r.id); });
+}
+
+/** How many posts an account would need to be covered for the next `days` days, and how many it has. */
+export function coverage(account, days = 7) {
+  const until = new Date(Date.now() + days * 864e5).toISOString();
+  const have = get("SELECT COUNT(*) n FROM targets WHERE account_id = ? AND status IN ('scheduled','queued','pending_approval','publishing') AND (scheduled_at IS NULL OR scheduled_at <= ?)", account.id, until).n;
+  return { want: Math.max(1, Math.round((account.cadence_per_day || 1) * days)), have };
 }
 
 /** Queue runway per account: how many days of scheduled/queued content are left. */

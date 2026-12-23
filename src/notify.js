@@ -8,10 +8,10 @@ export async function notify(kind, message, data = {}) {
   event(kind.includes('fail') || kind.includes('attention') ? 'error' : 'info', kind, message, { target_id: data.target_id, account_id: data.account_id });
   const url = process.env.PRIMETIME_WEBHOOK || getSetting('webhook_url');
   const enabled = getSetting('webhook_events', null);
-  if (!url || (enabled && !enabled.includes(kind))) return;
-  const text = `primetime · ${message}`;
+  if (!url || (enabled && !enabled.includes(kind))) return false;
+  const text = `primetime: ${message}`;
   let body, headers = { 'content-type': 'application/json' };
-  if (/discord(app)?\.com\/api\/webhooks/.test(url)) body = JSON.stringify({ content: text });
+  if (/discord(app)?\.com\/api\/webhooks/.test(url)) body = JSON.stringify({ content: text.slice(0, 1900), allowed_mentions: { parse: [] } });
   else if (/hooks\.slack\.com/.test(url)) body = JSON.stringify({ text });
   else if (/ntfy\./.test(url)) { body = text; headers = { 'content-type': 'text/plain', title: 'primetime' }; }
   else {
@@ -21,6 +21,9 @@ export async function notify(kind, message, data = {}) {
     if (!secret) { secret = crypto.randomBytes(24).toString('base64url'); setSetting('webhook_secret', secret); }
     headers['x-primetime-signature'] = 'sha256=' + crypto.createHmac('sha256', secret).update(body).digest('hex');
   }
-  try { await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) }); }
-  catch (e) { log('warn', `webhook failed: ${e.message}`); }
+  try {
+    const res = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) });
+    if (!res.ok) log('warn', `webhook answered HTTP ${res.status}`);
+    return res.ok;
+  } catch (e) { log('warn', `webhook failed: ${e.message}`); return false; }
 }

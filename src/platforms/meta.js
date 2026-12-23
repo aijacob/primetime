@@ -2,7 +2,7 @@
 import { config } from '../config.js';
 import { http, PlatformError, sleep } from '../util.js';
 import { requireCred } from '../secrets.js';
-import { publicUrl, ensureJpeg, readBytes } from '../media.js';
+import { hostedUrl, ensureJpeg, readBytes } from '../media.js';
 
 const G = () => `https://graph.facebook.com/${config.metaGraphVersion}`;
 const GV = () => `https://graph-video.facebook.com/${config.metaGraphVersion}`;
@@ -59,12 +59,11 @@ async function igWait(containerId, token, timeoutMs = 10 * 60e3) {
 }
 
 async function igImageUrl(m) {
-  const j = await ensureJpeg(m);
-  if (j.source_url && /^https?:/.test(j.source_url)) return j.source_url;
-  if (/localhost|127\.0\.0\.1/.test(config.publicUrl)) {
+  const u = hostedUrl(await ensureJpeg(m));
+  if (!u) {
     throw new PlatformError('Instagram downloads images from a public URL. Set PRIMETIME_PUBLIC_URL (see docs/public-url.md) or use media that is already hosted online.');
   }
-  return publicUrl(j);
+  return u;
 }
 
 // Videos go up with Meta's resumable upload, so no public URL is needed.
@@ -189,7 +188,7 @@ async function metricsFacebook({ creds, target }) {
       const { data } = await http(`${G()}/${target.external_id}/video_insights`, { query: { access_token: token } });
       const v = Object.fromEntries((data.data || []).map((d) => [d.name, d.values?.[0]?.value]));
       out.views = v.blue_reels_play_count ?? v.fb_reels_total_plays ?? v.total_video_views;
-      out.reach = v.post_impressions_unique;
+      out.reach = v.post_total_media_view_unique;
       out.raw = v;
     } catch (e) { if (e.auth) throw e; }
     return out;
@@ -199,16 +198,18 @@ async function metricsFacebook({ creds, target }) {
   out.likes = data.reactions?.summary?.total_count;
   out.comments = data.comments?.summary?.total_count;
   out.shares = data.shares?.count ?? 0;
-  for (const metric of ['post_media_view', 'post_impressions_unique', 'post_impressions']) {
+  // Meta removed the post_impressions metrics in 2026; these two replaced them.
+  for (const [metric, field] of [['post_media_view', 'views'], ['post_total_media_view_unique', 'reach']]) {
     try {
       const r = (await http(`${G()}/${target.external_id}/insights`, { query: { metric, access_token: token } })).data;
-      const val = r.data?.[0]?.values?.[0]?.value;
-      if (val != null) { out[metric === 'post_impressions_unique' ? 'reach' : 'views'] = val; break; }
+      out[field] = r.data?.[0]?.values?.[0]?.value;
     } catch (e) { if (e.auth) throw e; }
   }
   out.raw = data;
   return out;
 }
 
-export const facebook = { id: 'facebook', oauth, publish: publishFacebook, metrics: metricsFacebook, manualTokenHelp: 'Paste a user access token from Graph API Explorer with the scopes in docs/platforms.md; primetime swaps it for non-expiring Page tokens.', manualConnect: async ({ token }) => accountsFromUserToken(token) };
-export const instagram = { id: 'instagram', oauth, publish: publishInstagram, metrics: metricsInstagram, manualTokenHelp: facebook.manualTokenHelp, manualConnect: facebook.manualConnect };
+const stats = async ({ account, creds }) => (await http(`${G()}/${account.external_id}`, { query: { fields: 'followers_count', access_token: creds.access_token } })).data.followers_count;
+
+export const facebook = { id: 'facebook', oauth, stats, publish: publishFacebook, metrics: metricsFacebook, manualTokenHelp: 'Paste a user access token from Graph API Explorer with the scopes in docs/platforms.md; primetime swaps it for non-expiring Page tokens.', manualConnect: async ({ token }) => accountsFromUserToken(token) };
+export const instagram = { id: 'instagram', oauth, stats, publish: publishInstagram, metrics: metricsInstagram, manualTokenHelp: facebook.manualTokenHelp, manualConnect: facebook.manualConnect };

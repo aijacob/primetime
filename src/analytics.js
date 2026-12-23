@@ -1,7 +1,7 @@
 import { all, get, run } from './db.js';
 import { SPECS } from './platforms/specs.js';
-import { zonedParts, DAY_NAMES } from './time.js';
-import { median, nowIso, parseJson } from './util.js';
+import { zonedParts, localDate, DAY_NAMES } from './time.js';
+import { median, nowIso, parseJson, splitThread } from './util.js';
 import { getAccount, listAccounts } from './accounts.js';
 
 /**
@@ -29,17 +29,20 @@ export function recordMetrics(target_id, m, source = 'api') {
   m.watch_time ?? null, m.raw ? JSON.stringify(m.raw) : null, source);
 }
 
-/** Latest metrics row per target (prefers rows collected ≥20h after publishing). */
-function latestMetrics(targetIds) {
-  if (!targetIds.length) return new Map();
-  const rows = all(`SELECT * FROM metrics WHERE target_id IN (${targetIds.map(() => '?').join(',')}) ORDER BY collected_at`, ...targetIds);
-  const best = new Map();
-  for (const r of rows) {
-    const cur = best.get(r.target_id);
-    const mature = (r.age_hours ?? 0) >= 20 || r.source !== 'api';
-    if (!cur || mature || !cur._mature) best.set(r.target_id, { ...r, _mature: mature });
+/**
+ * Per target: `latest` for showing totals, and `fair` for comparing posts. `fair` is the first reading
+ * at least 20 hours in, so a week-old post isn't "better" than yesterday's just for being older, and a
+ * post from an hour ago doesn't count as a flop. Numbers typed in by hand stand in when there is no reading.
+ */
+function metricsFor(accountId, since) {
+  const out = new Map();
+  for (const r of all('SELECT m.* FROM metrics m JOIN targets t ON t.id = m.target_id WHERE t.account_id = ? AND t.published_at > ? ORDER BY m.id', accountId, since)) {
+    const cur = out.get(r.target_id) || {};
+    if (r.source === 'api') { if (!cur.api && (r.age_hours ?? 0) >= 20) cur.api = r; } else cur.manual = r;
+    cur.latest = r;
+    out.set(r.target_id, cur);
   }
-  return best;
+  return out;
 }
 
 /** Published posts of an account with their score and lift vs. the account's own median. */
@@ -50,11 +53,11 @@ export function observations(accountId, { days = 180 } = {}) {
   const rows = all(`SELECT t.id, t.published_at, t.external_url, t.options, t.body_override, p.body, p.format, p.media_ids, p.campaign
     FROM targets t JOIN posts p ON p.id = t.post_id
     WHERE t.account_id = ? AND t.status = 'published' AND t.published_at > ? ORDER BY t.published_at`, accountId, since);
-  const mets = latestMetrics(rows.map((r) => r.id));
+  const mets = metricsFor(accountId, since);
   const obs = [];
   for (const r of rows) {
-    const m = mets.get(r.id);
-    const value = scoreMetrics(acct.platform, m);
+    const m = mets.get(r.id)?.latest;
+    const value = scoreMetrics(acct.platform, mets.get(r.id)?.api || mets.get(r.id)?.manual);
     if (value == null) continue;
     const local = zonedParts(new Date(r.published_at), acct.tz);
     const body = r.body_override ?? r.body;
@@ -71,7 +74,7 @@ export function observations(accountId, { days = 180 } = {}) {
 }
 
 function inferFormat(mediaCount, body) {
-  if (!mediaCount) return /\n-{3,}\n/.test(body) ? 'thread' : 'text';
+  if (!mediaCount) return splitThread(body).length > 1 ? 'thread' : 'text';
   return mediaCount > 1 ? 'carousel' : 'single media';
 }
 
@@ -138,10 +141,26 @@ export async function insights({ account_id, project_id, days = 90 } = {}) {
 
 export function overviewStats() {
   const counts = Object.fromEntries(all('SELECT status, COUNT(*) n FROM targets GROUP BY status').map((r) => [r.status, r.n]));
+  const by_project = {};
+  for (const r of all('SELECT a.project_id pid, t.status, COUNT(*) n FROM targets t JOIN accounts a ON a.id = t.account_id GROUP BY a.project_id, t.status')) (by_project[r.pid] ??= {})[r.status] = r.n;
   const week = all(`SELECT a.platform, COUNT(*) n, SUM(COALESCE(m.views, m.reach, 0)) views FROM targets t JOIN accounts a ON a.id = t.account_id
     LEFT JOIN (SELECT target_id, MAX(id) mid FROM metrics GROUP BY target_id) lm ON lm.target_id = t.id LEFT JOIN metrics m ON m.id = lm.mid
     WHERE t.status = 'published' AND t.published_at > ? GROUP BY a.platform`, new Date(Date.now() - 7 * 864e5).toISOString());
-  return { counts, last7: week };
+  return { counts, by_project, last7: week };
+}
+
+// ---------- followers ----------
+export function recordFollowers(accountId, followers, tz = 'UTC') {
+  if (!Number.isFinite(Number(followers))) return;
+  run('INSERT INTO account_stats(account_id, day, followers) VALUES(?,?,?) ON CONFLICT(account_id, day) DO UPDATE SET followers = excluded.followers', accountId, localDate(new Date(), tz), Math.round(Number(followers)));
+}
+export function growth({ project_id, account_id, days = 90 } = {}) {
+  const since = new Date(Date.now() - days * 864e5).toISOString().slice(0, 10);
+  return listAccounts({ project_id }).filter((a) => !account_id || a.id === account_id).map((a) => {
+    const series = all('SELECT day, followers FROM account_stats WHERE account_id = ? AND day >= ? ORDER BY day', a.id, since);
+    const first = series[0], last = series.at(-1);
+    return { account_id: a.id, account: `${a.platform}:${a.handle}`, platform: a.platform, handle: a.handle, followers: last?.followers ?? null, change: series.length > 1 ? last.followers - first.followers : null, since: first?.day || null, series };
+  });
 }
 
 /** Hashtags you've used, with how posts carrying them did vs the account's typical post. */

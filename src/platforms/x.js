@@ -1,4 +1,4 @@
-import { http, PlatformError, sleep } from '../util.js';
+import { http, PlatformError, sleep, postChain, splitThread } from '../util.js';
 import { appCred, requireCred } from '../secrets.js';
 import { readBytes } from '../media.js';
 
@@ -64,22 +64,19 @@ async function upload(token, m) {
   return mediaId;
 }
 
-async function publish({ account, creds, body, media }) {
+async function publish({ account, creds, body, media, progress }) {
   const token = creds.access_token;
   const auth = { authorization: `Bearer ${token}` };
   const ids = [];
-  for (const m of media) ids.push(await upload(token, m));
-  const parts = body.split(/\n-{3,}\n/).map((s) => s.trim()).filter(Boolean);
+  if (!progress?.done?.length) for (const m of media) ids.push(await upload(token, m));
+  const parts = splitThread(body).filter(Boolean);
   if (!parts.length) parts.push('');
-  let first, prev;
-  for (let i = 0; i < parts.length; i++) {
-    const payload = { text: parts[i] };
+  const [first] = await postChain(parts, progress, async (text, prev, i) => {
+    const payload = { text };
     if (i === 0 && ids.length) payload.media = { media_ids: ids };
     if (prev) payload.reply = { in_reply_to_tweet_id: prev };
-    const r = (await http(`${API}/tweets`, { method: 'POST', headers: auth, json: payload, commit: true })).data.data;
-    prev = r.id;
-    first ??= r.id;
-  }
+    return (await http(`${API}/tweets`, { method: 'POST', headers: auth, json: payload, commit: true })).data.data.id;
+  });
   return { externalId: first, url: `https://x.com/${account.handle}/status/${first}` };
 }
 
@@ -89,4 +86,10 @@ async function metrics({ creds, target }) {
   return { views: p.impression_count, likes: p.like_count, comments: p.reply_count, shares: (p.retweet_count || 0) + (p.quote_count || 0), saves: p.bookmark_count, raw: p };
 }
 
-export default { id: 'x', oauth, refresh, publish, metrics, metricCheckpoints: [24, 168] };
+async function stats({ creds }) {
+  const { data } = await http(`${API}/users/me`, { headers: { authorization: `Bearer ${creds.access_token}` }, query: { 'user.fields': 'public_metrics' } });
+  return data.data?.public_metrics?.followers_count;
+}
+
+// X bills every read, so numbers are collected twice per post and followers once a week.
+export default { id: 'x', oauth, refresh, publish, metrics, stats, statsEveryDays: 7, metricCheckpoints: [24, 168] };
