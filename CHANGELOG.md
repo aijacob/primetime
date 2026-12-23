@@ -15,6 +15,7 @@
 - A restart in the middle of publishing left posts stuck.
 - Cadences under one a day ignored earlier posts, active hours past midnight ("20-2") never scheduled anything, and new posts pulled the timing model down before their numbers had settled.
 - Calendars exported from Excel (semicolons, byte order mark) now import. Times with seconds are read in the right time zone.
+- `primetime queue` and `primetime post` show times in your time zone instead of UTC.
 - The word "null" no longer shows up under More options.
 - Facebook numbers use the metrics that replaced the ones Meta removed in 2026.
 

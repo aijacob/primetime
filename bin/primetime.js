@@ -176,13 +176,15 @@ Next: ${/localhost/.test(config.publicUrl) ? `primetime start   then sign in at 
 
     case 'post': {
       const { createPost } = await import('../src/service.js');
+      const { fmtLocal } = await import('../src/time.js');
+      const tz = (await import('../src/accounts.js')).ensureDefaultProject().timezone;
       const text = pos.join(' ');
       const when = flags.now ? 'now' : flags.best ? 'best' : flags.at || 'queue';
       const options = {};
       for (const k of ['title', 'subreddit', 'link']) if (flags[k]) options[k] = flags[k];
       if (flags['first-comment']) options.first_comment = flags['first-comment'];
       const p = await createPost({ text, platforms: String(flags.to || '').split(',').filter(Boolean), media: flags.media ? String(flags.media).split(',') : [], when, options, approval: flags.approval, campaign: flags.campaign, source: 'cli', format: flags.format });
-      table(p.targets.map((t) => ({ target: t.id, account: `${t.platform}:${t.handle}`, status: t.status, at: t.scheduled_at || '' })));
+      table(p.targets.map((t) => ({ target: t.id, account: `${t.platform}:${t.handle}`, status: t.status, at: fmtLocal(t.scheduled_at, tz) })));
       for (const [k, v] of Object.entries(p.lint || {})) for (const w of [...v.warnings, ...v.tips]) console.log(`  ${k}: ${w}`);
       const { workerAlive } = await import('../src/worker.js');
       if (!workerAlive()) console.log('\nNote: no primetime worker is running. Start one with "primetime start" so this goes out.');
@@ -191,9 +193,11 @@ Next: ${/localhost/.test(config.publicUrl) ? `primetime start   then sign in at 
 
     case 'queue': {
       const { listTargets } = await import('../src/service.js');
+      const { fmtLocal } = await import('../src/time.js');
+      const tz = (await import('../src/accounts.js')).ensureDefaultProject().timezone;
       const days = +(flags.days || 14);
       const rows = listTargets({ status: flags.status ? String(flags.status).split(',') : ['pending_approval', 'queued', 'scheduled', 'needs_attention', 'failed'], to: new Date(Date.now() + days * 864e5) });
-      return table(rows.map((t) => ({ when: (t.scheduled_at || '').replace('T', ' ').slice(0, 16), account: `${t.platform}:${t.handle}`, status: t.status, text: t.text.replace(/\s+/g, ' ').slice(0, 50), error: t.last_error || '' })));
+      return table(rows.map((t) => ({ when: t.scheduled_at ? fmtLocal(new Date(t.scheduled_at), tz) : '', account: `${t.platform}:${t.handle}`, status: t.status, text: t.text.replace(/\s+/g, ' ').slice(0, 50), error: t.last_error || '' })));
     }
 
     case 'best': {
@@ -348,9 +352,10 @@ WantedBy=default.target`);
     case 'report': {
       const fs = await import('node:fs');
       const { buildReport, reportHtml } = await import('../src/report.js');
+      const { localDate } = await import('../src/time.js');
       const { getProject } = await import('../src/accounts.js');
       const r = buildReport({ project_id: typeof flags.brand === 'string' ? getProject(flags.brand)?.id : undefined, days: flags.days });
-      const file = typeof flags.out === 'string' ? flags.out : `report-${r.to.slice(0, 10)}.html`;
+      const file = typeof flags.out === 'string' ? flags.out : `report-${localDate(new Date(r.to), r.timezone)}.html`;
       fs.writeFileSync(file, reportHtml(r));
       console.log(`${r.brand}: ${r.totals.posts} posts, ${r.totals.views} views in ${r.days} days. Written to ${file} (open it and print to PDF).`);
       return;
