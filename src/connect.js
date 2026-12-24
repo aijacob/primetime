@@ -5,6 +5,9 @@ import { randomToken, pkcePair } from './crypto.js';
 import { nowIso } from './util.js';
 import { providers, drivers } from './platforms/index.js';
 import { upsertAccount, ensureDefaultProject } from './accounts.js';
+import { resumeAfterReconnect } from './service.js';
+
+const save = (project_id, a) => { const acct = upsertAccount(project_id, a); resumeAfterReconnect(acct.id); return acct; };
 
 export const redirectUriFor = (provider) => `${config.publicUrl}/oauth/callback/${provider}`;
 
@@ -26,7 +29,7 @@ export async function finishConnect(provider, query, userId) {
   if (st.extra && userId && st.extra !== userId) throw new Error('This sign-in was started by a different primetime user.');
   if (Date.now() - new Date(st.created_at) > 20 * 60e3) throw new Error('Sign-in took too long. Start again.');
   const accounts = await providers[provider].oauth.exchange({ code: query.code, redirectUri: redirectUriFor(provider), verifier: st.verifier });
-  return accounts.map((a) => upsertAccount(st.project_id, a));
+  return accounts.map((a) => save(st.project_id, a));
 }
 
 /** Token paste / app password. fields = { token } or platform-specific fields (Bluesky). */
@@ -34,7 +37,7 @@ export async function manualConnect(platform, fields, project_id) {
   const d = drivers[platform];
   if (!d?.manualConnect) throw new Error(`${platform} can't be connected by pasting a token; use the Connect button.`);
   const accounts = await d.manualConnect(fields);
-  return accounts.map((a) => upsertAccount(project_id || ensureDefaultProject().id, a));
+  return accounts.map((a) => save(project_id || ensureDefaultProject().id, a));
 }
 
 export function connectCatalog() {

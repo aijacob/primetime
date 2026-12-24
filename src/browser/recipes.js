@@ -28,6 +28,8 @@ async function attach(page, inputSelectors, files) {
   return false;
 }
 
+import { splitThread } from '../util.js';
+
 export const RECIPES = {
   x: {
     home: 'https://x.com/home',
@@ -35,7 +37,7 @@ export const RECIPES = {
     async fill(page, { body, files }) {
       const box = await first(page, ['[data-testid="tweetTextarea_0"]', 'div[role="textbox"][contenteditable="true"]']);
       if (!box) return false;
-      await typeInto(page, box, body.split(/\n-{3,}\n/)[0]);
+      await typeInto(page, box, splitThread(body)[0]);
       return attach(page, ['input[data-testid="fileInput"]', 'input[type="file"]'], files);
     },
     async submit(page) {
@@ -157,7 +159,7 @@ export const RECIPES = {
       const open = await first(page, [(p) => p.getByRole('button', { name: /What's new|Create/ }), (p) => p.getByText(/What's new\?/)], 15000);
       if (open) await open.click();
       const box = await first(page, ['div[role="textbox"][contenteditable="true"]'], 15000);
-      if (box) await typeInto(page, box, body.split(/\n-{3,}\n/)[0]);
+      if (box) await typeInto(page, box, splitThread(body)[0]);
       if (files.length) await attach(page, ['input[type="file"]'], files);
       return !!box;
     },

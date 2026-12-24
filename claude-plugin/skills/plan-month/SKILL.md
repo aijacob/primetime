@@ -5,13 +5,14 @@ description: Plan and schedule weeks or months of social posts through primetime
 
 # Plan a content run with primetime
 
-primetime is the user's own scheduler. Its MCP tools (`list_accounts`, `get_insights`, `best_times`, `lint_post`, `upload_media`, `schedule_batch`, `list_posts`, …) do the posting and timing. Your job is the plan and the copy.
+primetime is the user's own scheduler. Its MCP tools (`content_plan`, `list_accounts`, `get_insights`, `best_times`, `lint_post`, `upload_media`, `schedule_batch`, `list_posts`, …) do the posting and timing. Your job is the plan and the copy.
 
 ## 1. Take stock (read-only, no need to ask)
 
-1. `list_accounts`: which accounts exist, their cadence (posts/day), audience time zone, `days_covered` already queued, and any account that needs reconnecting.
-2. `get_insights` for each account you'll post to: strongest hours, formats, caption lengths, hashtags, top and weakest posts, recommendations. Base the plan on these, not on generic advice. With fewer than ~8 measured posts, say the timing is still mostly platform norms.
-3. `list_posts` with status `scheduled,queued,pending_approval` for the period, so you don't duplicate what's already planned.
+1. `content_plan`: the brand's pillars and the facts it may use, how recent posts were spread over them, how many posts each account still needs, quiet days and recent opening lines to avoid repeating. If there are no pillars yet, agree on three to five with the user and save them with `set_pillars`.
+2. `list_accounts`: which accounts exist, their cadence (posts/day), audience time zone, `days_covered` already queued, and any account that needs reconnecting.
+3. `get_insights` for each account you'll post to: strongest hours, formats, caption lengths, hashtags, top and weakest posts, recommendations. Base the plan on these, not on generic advice. With fewer than ~8 measured posts, say the timing is still mostly platform norms.
+4. `list_posts` with status `scheduled,queued,pending_approval` for the period, so you don't duplicate what's already planned.
 
 ## 2. Pin down the brief
 
@@ -45,7 +46,7 @@ Use `overrides` for per-platform text, e.g. `{"x": "…", "linkedin": "…", "in
 ## 5. Schedule
 
 - `schedule_batch` with the approved posts. Date-bound posts get a `when` time (or `not_before` plus `when: "best"`); everything else `when: "queue"`.
-- Use `campaign` to group the run (e.g. "Jan 2027 – Old Port") so insights can compare it later.
+- Set `pillar` on every post so the balance and the reports stay right, and use `campaign` to group the run (e.g. "Jan 2027 – Old Port") so insights can compare it later.
 - If the project requires approval, posts land in `pending_approval`; tell the user to approve in the dashboard or ask you to `approve_posts`.
 - Report: how many posts per account, first and last date, and any item that failed with its reason. Never re-submit items that succeeded.
 

@@ -8,9 +8,8 @@ import {
 } from './crypto.js';
 import { id, nowIso, htmlEscape, parseJson } from './util.js';
 
-export const ROLES = ['viewer', 'editor', 'admin', 'owner'];
-export const rank = (r) => ROLES.indexOf(r);
-export const atLeast = (user, role) => !!user && rank(user.role) >= rank(role);
+import { ROLES, rank, atLeast } from './roles.js';
+export { ROLES, rank, atLeast };
 
 const DUMMY_HASH = hashPassword(randomToken(12)); // equalises timing for unknown emails
 
@@ -96,6 +95,7 @@ export function adminResetPassword(email, password, { clear2fa = false } = {}) {
   run('UPDATE users SET password_hash = ?, failed_logins = 0, locked_until = NULL, password_changed_at = ? WHERE id = ?', hashPassword(password), nowIso(), u.id);
   if (clear2fa) run('UPDATE users SET totp_enabled = 0, totp_secret = NULL, recovery_codes = NULL WHERE id = ?', u.id);
   revokeUserSessions(u.id);
+  run('DELETE FROM mcp_tokens WHERE user_id = ?', u.id); // whoever had the old password may have connected Claude with it
 }
 
 // ---------- rate limiting (per IP, in memory) ----------
@@ -174,9 +174,7 @@ export function login(email, password, req) {
   if (!u) { verifyPassword(String(password), DUMMY_HASH); throw Object.assign(new Error('Email or password is wrong.'), { status: 401 }); }
   if (u.locked_until && new Date(u.locked_until) > new Date()) throw Object.assign(new Error('This account is locked for a few minutes after too many wrong passwords.'), { status: 423 });
   if (!verifyPassword(String(password), u.password_hash)) {
-    const n = u.failed_logins + 1;
-    run('UPDATE users SET failed_logins = ?, locked_until = ? WHERE id = ?', n, n >= 8 ? new Date(Date.now() + 15 * 60e3).toISOString() : null, u.id);
-    audit(u.id, 'login.failed', null, req);
+    wrongPassword(u, req);
     throw Object.assign(new Error('Email or password is wrong.'), { status: 401 });
   }
   if (u.disabled) throw Object.assign(new Error('This account is disabled.'), { status: 403 });
@@ -185,6 +183,12 @@ export function login(email, password, req) {
   run('UPDATE users SET last_login_at = ? WHERE id = ?', nowIso(), u.id);
   audit(u.id, 'login', null, req);
   return { user: u, totpRequired: false, session: createSession(u, req) };
+}
+
+function wrongPassword(u, req) {
+  const n = u.failed_logins + 1;
+  run('UPDATE users SET failed_logins = ?, locked_until = ? WHERE id = ?', n, n >= 8 ? new Date(Date.now() + 15 * 60e3).toISOString() : null, u.id);
+  audit(u.id, 'login.failed', null, req);
 }
 
 /** Step 2: code from the authenticator app (or a recovery code). Upgrades the pending session. */
@@ -374,8 +378,12 @@ export function authorizeSubmit(form, req) {
   const wait = rateLimit(`oauth:${clientIp(req)}`, 10, 15 * 60e3);
   if (wait) return authorizePage(form, 'Too many attempts. Try again later.');
   const u = getUserByEmail(form.email);
-  if (!u || u.disabled || !verifyPassword(String(form.password || ''), u.password_hash)) { if (!u) verifyPassword('x', DUMMY_HASH); return authorizePage(form, 'Email or password is wrong.'); }
-  if (u.totp_enabled && !verifySecondFactor(u, form.code)) return authorizePage(form, 'Enter the current code from your authenticator app.');
+  if (u?.locked_until && new Date(u.locked_until) > new Date()) return authorizePage(form, 'This account is locked for a few minutes after too many wrong passwords.');
+  if (!u || u.disabled || !verifyPassword(String(form.password || ''), u.password_hash)) { if (u) wrongPassword(u, req); else verifyPassword('x', DUMMY_HASH); return authorizePage(form, 'Email or password is wrong.'); }
+  if (u.totp_enabled) {
+    if (rateLimit(`totp:${u.id}`, 8, 10 * 60e3)) return authorizePage(form, 'Too many codes. Wait a few minutes.');
+    if (!verifySecondFactor(u, form.code)) return authorizePage(form, 'Enter the current code from your authenticator app.');
+  } else if (needs2faSetup(u)) return authorizePage(form, 'Your workspace requires two-step sign-in for admins. Turn it on in primetime first.');
   const code = randomToken(24);
   run('INSERT INTO mcp_codes(code, client_id, redirect_uri, challenge, expires_at, user_id) VALUES(?,?,?,?,?,?)', sha256(code), c.client_id, form.redirect_uri, form.code_challenge, new Date(Date.now() + 5 * 60e3).toISOString(), u.id);
   audit(u.id, 'oauth.authorize', c.name, req);
@@ -436,6 +444,18 @@ h1{font-size:22px;margin:0 0 12px}label{display:block;margin:14px 0;font-size:14
 button{background:#1A1F2B;color:#fff;border:0;border-radius:6px;padding:11px 18px;font-size:15px;cursor:pointer}.err{color:#B42318}
 @media (prefers-color-scheme:dark){body{background:#12151C;color:#E8EAEE}main{background:#1A1E27;border-color:#2E3442}label{color:#A3AAB7}input{border-color:#2E3442}button{background:#E8EAEE;color:#12151C}}</style>
 </head><body><main><h1>${htmlEscape(title)}</h1>${inner}</main></body></html>`;
+}
+
+/** Daily cleanup of expired sign-ins and old log rows. */
+export function prune() {
+  const now = nowIso(), ago = (d) => new Date(Date.now() - d * 864e5).toISOString();
+  run('DELETE FROM sessions WHERE expires_at < ?', now);
+  run('DELETE FROM mcp_tokens WHERE expires_at < ?', now);
+  run('DELETE FROM mcp_codes WHERE expires_at < ?', now);
+  run('DELETE FROM mcp_clients WHERE created_at < ? AND client_id NOT IN (SELECT client_id FROM mcp_tokens)', ago(2));
+  run('DELETE FROM invites WHERE expires_at < ? AND used_at IS NULL', now);
+  run('DELETE FROM events WHERE at < ?', ago(120));
+  run('DELETE FROM audit WHERE at < ?', ago(400));
 }
 
 // ---------- security settings ----------

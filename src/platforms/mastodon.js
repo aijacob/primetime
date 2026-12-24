@@ -1,6 +1,6 @@
 // Mastodon (and compatible servers). Token from Preferences → Development → New application with
 // scopes read:statuses write:statuses write:media read:accounts.
-import { http, PlatformError, sleep } from '../util.js';
+import { http, sleep, postChain, splitThread } from '../util.js';
 import { readBytes } from '../media.js';
 
 const base = (creds) => creds.instance.replace(/\/$/, '');
@@ -15,19 +15,19 @@ async function uploadMedia(creds, m) {
   return att.id;
 }
 
-async function publish({ creds, body, options, media, target }) {
+async function publish({ creds, body, options, media, target, progress }) {
   const ids = [];
-  for (const m of media.slice(0, 4)) ids.push(await uploadMedia(creds, m));
-  const parts = body.split(/\n-{3,}\n/).map((s) => s.trim()).filter(Boolean);
-  let first, prev;
-  for (let i = 0; i < Math.max(1, parts.length); i++) {
-    const payload = { status: parts[i] || '', visibility: options.visibility || 'public', language: options.language || undefined, spoiler_text: i === 0 ? options.content_warning || undefined : undefined };
+  if (!progress?.done?.length) for (const m of media.slice(0, 4)) ids.push(await uploadMedia(creds, m));
+  const parts = splitThread(body).filter(Boolean);
+  if (!parts.length) parts.push('');
+  const [first] = await postChain(parts, progress, async (text, prev, i) => {
+    const payload = { status: text, visibility: options.visibility || 'public', language: options.language || undefined, spoiler_text: i === 0 ? options.content_warning || undefined : undefined };
     if (i === 0 && ids.length) payload.media_ids = ids;
-    if (prev) payload.in_reply_to_id = prev;
+    if (prev) payload.in_reply_to_id = prev.id;
     // Idempotency-Key makes a retried request return the same status instead of posting twice.
     const s = (await http(`${base(creds)}/api/v1/statuses`, { method: 'POST', headers: { ...H(creds), 'idempotency-key': `${target?.id || 'x'}-${i}` }, json: payload, commit: true })).data;
-    first ??= s; prev = s.id;
-  }
+    return { id: s.id, url: s.url };
+  });
   return { externalId: first.id, url: first.url };
 }
 
@@ -38,6 +38,7 @@ async function metrics({ creds, target }) {
 
 export default {
   id: 'mastodon', publish, metrics,
+  stats: async ({ creds }) => (await http(`${base(creds)}/api/v1/accounts/verify_credentials`, { headers: H(creds) })).data.followers_count,
   manualFields: [
     { name: 'instance', label: 'Server (e.g. https://mastodon.social)' },
     { name: 'access_token', label: 'Access token', secret: true },

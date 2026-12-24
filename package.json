@@ -1,6 +1,6 @@
 {
   "name": "primetime",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Self-hosted social media autopilot: queue months of posts, publish at your audience's peak hours, learn from the results, and drive it all from Claude over MCP.",
   "type": "module",
   "bin": {

@@ -139,8 +139,15 @@ async function metrics({ account, creds, target }) {
   return out;
 }
 
+async function stats({ account, creds }) {
+  const urn = account.meta.author_urn;
+  if (urn.includes(':organization:')) return (await http(`${REST}/networkSizes/${encodeURIComponent(urn)}`, { headers: H(creds.access_token), query: { edgeType: 'COMPANY_FOLLOWED_BY_MEMBER' } })).data.firstDegreeSize;
+  if (!scopes().includes('r_member_profileAnalytics')) return undefined;
+  return (await http(`${REST}/memberFollowersCount`, { headers: H(creds.access_token), query: { q: 'me' } })).data.elements?.[0]?.memberFollowersCount;
+}
+
 export default {
-  id: 'linkedin', oauth, refresh, publish, metrics,
+  id: 'linkedin', oauth, refresh, publish, metrics, stats,
   manualTokenHelp: 'Paste an access token from LinkedIn\'s token generator (scopes: openid profile w_member_social).',
   async manualConnect({ token }) { return accountsFor({ access_token: token, expires_in: 55 * 86400 }); },
 };

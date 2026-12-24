@@ -48,6 +48,7 @@ async function publish({ account, creds, body, options, media }) {
 
 export default {
   id: 'telegram', publish,
+  stats: ({ account, creds }) => call(creds.bot_token, 'getChatMemberCount', { chat_id: account.meta.chat_id }),
   manualFields: [
     { name: 'bot_token', label: 'Bot token from @BotFather', secret: true },
     { name: 'chat', label: 'Channel or group (@channelname or numeric id). Add the bot as an admin first.' },

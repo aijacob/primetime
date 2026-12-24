@@ -20,6 +20,8 @@ function h(tag, attrs, ...kids) {
   for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return el;
 }
+// replaceChildren() prints a null as the word "null"; skip those here, once.
+const swap = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 const mount = (node) => { $app.replaceChildren(node); };
 
 async function api(path, opts = {}) {
@@ -86,6 +88,7 @@ function fmtWhen(iso, zone = tz()) {
 }
 function fromNow(iso) {
   const ms = new Date(iso) - Date.now();
+  if (Math.abs(ms) < 60e3) return ms >= 0 ? 'in a moment' : 'just now';
   const m = Math.round(Math.abs(ms) / 60e3);
   const s = m < 60 ? `${m} min` : m < 48 * 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`;
   return ms >= 0 ? `in ${s}` : `${s} ago`;
@@ -177,16 +180,30 @@ async function boot() {
   if (S.me.needs_2fa_setup) location.hash = '#account';
   route();
 }
-async function refresh() { S = await api('/api/state'); }
+// One brand at a time: the chosen one is always S.projects[0], and S.accounts holds only its accounts.
+const chosenBrand = () => { try { return localStorage.getItem('pt-brand'); } catch { return null; } };
+async function refresh() {
+  S = await api('/api/state');
+  const cur = S.projects.find((p) => p.id === chosenBrand()) || S.projects[0];
+  S.brands = [...S.projects];
+  S.projects = [cur, ...S.projects.filter((p) => p !== cur)];
+  S.allAccounts = S.accounts;
+  S.accounts = S.accounts.filter((a) => a.project_id === cur.id);
+  S.runway = S.runway.filter((r) => S.accounts.some((a) => a.id === r.account_id));
+  S.stats.counts = S.stats.by_project[cur.id] || {};
+}
+const brand = () => S.projects[0];
+const inBrand = () => `project=${brand().id}`;
+function switchBrand(id) { try { localStorage.setItem('pt-brand', id); } catch { /* private mode */ } guideDay = 0; draft.accounts.clear(); insightAcct = null; return refresh().then(rerender); }
 
 function shortcuts(e) {
   if (e.target.closest('input,textarea,select,[contenteditable]') || e.metaKey || e.ctrlKey || e.altKey || !S) return;
-  const map = { n: '#compose', g: '#guide', p: '#posts', i: '#insights', l: '#library' };
+  const map = { n: '#compose', g: '#guide', c: '#calendar', p: '#posts', i: '#insights', l: '#library' };
   if (map[e.key]) { location.hash = map[e.key]; e.preventDefault(); }
 }
 
 function nav() {
-  return [['guide', 'Guide'], ['compose', 'New post', 'editor'], ['posts', 'Posts'], ['library', 'Library'], ['insights', 'Insights'], ['accounts', 'Accounts'], ['claude', 'Claude'], ['team', 'Team', 'admin'], ['settings', 'Settings', 'admin']]
+  return [['guide', 'Guide'], ['calendar', 'Calendar'], ['compose', 'New post', 'editor'], ['posts', 'Posts'], ['autopilot', 'Autopilot'], ['library', 'Library'], ['insights', 'Insights'], ['accounts', 'Accounts'], ['claude', 'Claude'], ['team', 'Team', 'admin'], ['settings', 'Settings', 'admin']]
     .filter(([, , role]) => !role || can(role));
 }
 
@@ -196,11 +213,18 @@ function shell(active, content) {
     h('a', { class: 'skip', href: '#main', onclick: (e) => { e.preventDefault(); document.getElementById('main')?.focus(); } }, 'Skip to content'),
     h('nav', { class: 'rail', 'aria-label': 'Main' },
       h('div', { class: 'brand' }, h('img', { src: '/favicon.svg', alt: '', width: 26, height: 26 }), 'primetime'),
+      S.brands.length > 1 ? h('select', { class: 'brand-pick', 'aria-label': 'Brand', onchange: act((e) => switchBrand(e.target.value)) }, S.brands.map((b) => h('option', { value: b.id, selected: b.id === brand().id }, b.name))) : null,
       nav().map(([id, label]) => h('a', { href: '#' + id, 'aria-current': active === id ? 'page' : null }, label, id === 'posts' && attention ? h('span', { class: 'count', title: 'Need a look' }, attention) : null)),
       h('div', { class: 'spacer' }),
       h('a', { href: '#account', class: 'me', 'aria-current': active === 'account' ? 'page' : null }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, (S.me.name || S.me.email)[0].toUpperCase()), h('span', { class: 'me-text' }, h('b', {}, S.me.name || S.me.email), h('small', {}, ROLE_LABEL[S.me.role]))),
       h('div', { class: 'meta' }, themeToggle(), h('span', {}, `Times in ${tz()}, v${S.version}`))),
-    h('main', { id: 'main', tabindex: '-1' }, content));
+    h('main', { id: 'main', tabindex: '-1' }, pausedBar(), content));
+}
+
+function pausedBar() {
+  if (!S.paused) return null;
+  return h('div', { class: 'alert bad paused', role: 'status' }, h('span', {}, h('b', {}, 'Publishing is paused. '), `${S.paused.by} stopped it ${fromNow(S.paused.at)}${S.paused.reason ? `: ${S.paused.reason}` : ''}. Nothing goes out on any account.`),
+    can('admin') ? h('button', { class: 'btn', onclick: act(async () => { await api('/api/pause', { body: { paused: false } }); await refresh(); rerender(); }, 'Publishing is back on') }, 'Resume publishing') : null);
 }
 
 async function route() {
@@ -208,7 +232,7 @@ async function route() {
   const params = new URLSearchParams(qs || '');
   if (name === 'signup') return showAuth();
   if (params.get('connected')) { toast(`Connected ${params.get('connected')}`); history.replaceState(null, '', '#accounts'); await refresh(); }
-  const views = { guide: guideView, compose: composeView, posts: postsView, library: libraryView, insights: insightsView, accounts: accountsView, claude: claudeView, team: teamView, settings: settingsView, account: accountView };
+  const views = { guide: guideView, calendar: calendarView, autopilot: autopilotView, compose: composeView, posts: postsView, library: libraryView, insights: insightsView, accounts: accountsView, claude: claudeView, team: teamView, settings: settingsView, account: accountView };
   const view = S.me.needs_2fa_setup ? 'account' : (views[name] ? name : 'guide');
   try { mount(shell(view, await views[view](params))); }
   catch (e) { if (e.status === 401) return showAuth(); mount(shell(view, h('div', { class: 'alert bad' }, e.message))); }
@@ -224,13 +248,15 @@ async function guideView() {
   const dayStart = (off) => { const d = new Date(Date.UTC(today.y, today.m - 1, today.d + off)); return zonedToUtc(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), 0, 0, zone); };
   const start = dayStart(guideDay), end = dayStart(guideDay + 1);
   const accounts = S.accounts.filter((a) => a.status !== 'paused');
-  const newPost = can('editor') ? h('a', { class: 'btn primary', href: '#compose' }, 'New post') : null;
-  if (!accounts.length) return [head('Guide', null, newPost), onboarding(), h('div', { class: 'panel empty' }, h('h2', {}, 'No accounts yet'), h('p', {}, can('admin') ? 'Connect Instagram, LinkedIn, X and the rest; posts then appear here on their time slots.' : 'An admin needs to connect the social accounts first.'), can('admin') ? h('a', { class: 'btn primary', href: '#accounts' }, 'Connect accounts') : null)];
+  const newPost = [
+    can('admin') && !S.paused && S.accounts.length ? h('button', { class: 'btn ghost', onclick: act(async () => { const reason = prompt('Stop every account from publishing? Add a reason for your team if you like.', ''); if (reason === null) return; await api('/api/pause', { body: { paused: true, reason } }); await refresh(); rerender(); }) }, 'Pause everything') : null,
+    can('editor') ? h('a', { class: 'btn primary', href: '#compose' }, 'New post') : null];
+  if (!accounts.length) return [head('Guide', null, ...newPost), onboarding(), h('div', { class: 'panel empty' }, h('h2', {}, 'No accounts yet'), h('p', {}, can('admin') ? 'Connect Instagram, LinkedIn, X and the rest; posts then appear here on their time slots.' : 'An admin needs to connect the social accounts first.'), can('admin') ? h('a', { class: 'btn primary', href: '#accounts' }, 'Connect accounts') : null)];
   const [targets, ins, upcoming, unplaced] = await Promise.all([
-    api(`/api/targets?from=${start.toISOString()}&to=${end.toISOString()}`),
-    api('/api/insights?days=120').catch(() => []),
-    api(`/api/targets?status=scheduled&from=${new Date().toISOString()}&limit=1`),
-    api('/api/targets?status=pending_approval,needs_attention,failed&limit=50'),
+    api(`/api/targets?from=${start.toISOString()}&to=${end.toISOString()}&${inBrand()}`),
+    api(`/api/insights?days=120&${inBrand()}`).catch(() => []),
+    api(`/api/targets?status=scheduled&from=${new Date().toISOString()}&limit=1&${inBrand()}`),
+    api(`/api/targets?status=pending_approval,needs_attention,failed&limit=50&${inBrand()}`),
   ]);
   const heatBy = Object.fromEntries(ins.map((i) => [i.account.id, i.heatmap]));
   const next = upcoming[0];
@@ -244,13 +270,14 @@ async function guideView() {
   const rows = accounts.map((a) => {
     const heat = heatBy[a.id] || [];
     const [h0, h1] = (a.active_hours || '7-23').split('-').map(Number);
+    const awake = (x) => (h1 > h0 ? x >= h0 && x < h1 : x >= h0 || x < h1); // "20-2" runs past midnight
     const vals = heat.map((x) => x.lift_pct);
     const max = Math.max(10, ...vals), min = Math.min(-10, ...vals);
     const cells = [...Array(24).keys()].map((hh) => {
       const lp = parts(new Date(start.getTime() + hh * 3600e3 + 1800e3), a.tz);
       const cell = heat.find((x) => x.dow === lp.dow && x.hour === lp.h);
       let cls = 'g-cell';
-      if (lp.h < h0 || lp.h >= h1) cls += ' off';
+      if (!awake(lp.h)) cls += ' off';
       else if (cell) { const r = (cell.lift_pct - min) / (max - min); cls += r > 0.85 ? ' h4' : r > 0.68 ? ' h3' : r > 0.5 ? ' h2' : r > 0.32 ? ' h1' : ''; }
       return h('div', { class: cls, title: cell ? `${DAY[lp.dow]} ${pad(lp.h)}:00 their time, ${lift(cell.lift_pct)} vs a typical post` : '' });
     });
@@ -274,10 +301,12 @@ async function guideView() {
     const chan = parseFloat(getComputedStyle(g).getPropertyValue('--chan')) || 172;
     g.scrollLeft = Math.max(0, (g.scrollWidth - chan) * frac - 40);
   }, 0);
-  return [head('Guide', 'Each row is an account, shaded by how well each hour tends to do for its audience. Darker means more reach.', newPost),
+  const quiet = quietFor(start);
+  return [head('Guide', 'Each row is an account, shaded by how well each hour tends to do for its audience. Darker means more reach.', ...newPost),
     onboarding(),
     next ? h('p', { class: 'nextup' }, 'Next on air: ', platDot(next.platform), h('b', {}, `${platName(next.platform)} ${next.handle}`), ` at ${fmtWhen(next.scheduled_at)}, ${fromNow(next.scheduled_at)}.`) : null,
     unplaced.length ? h('div', { class: 'alert' }, `${unplaced.length} post${unplaced.length > 1 ? 's' : ''} need${unplaced.length > 1 ? '' : 's'} you: approvals, failures or checks. `, h('a', { href: '#posts?status=attention' }, 'Review them')) : null,
+    quiet ? h('div', { class: 'alert' }, `Quiet day${quiet.reason ? ` (${quiet.reason})` : ''}: nothing is scheduled here. `, can('admin') ? h('a', { href: '#settings' }, 'Change quiet days') : null) : null,
     h('div', { class: 'guide-tools' }, days, legend),
     h('div', { class: 'guide' }, h('div', { class: 'guide-inner' }, hours, rows, nowLine)),
     runwayNote()];
@@ -291,7 +320,7 @@ function onboarding() {
     ['Describe your brand voice', !!S.projects[0]?.voice, '#settings'],
     ['Turn on two-step sign-in', S.me.totp_enabled, '#account'],
     ['Queue a week of posts', S.runway.some((r) => r.days_covered >= 7), '#compose'],
-    ['Connect Claude', false, '#claude'],
+    ['Tell autopilot what you talk about', !!brand().autopilot?.pillars?.length, '#autopilot'],
   ];
   const done = steps.filter((s) => s[1]).length;
   if (done >= 4) return null;
@@ -303,13 +332,12 @@ function onboarding() {
 function runwayNote() {
   const low = S.runway.filter((r) => r.days_covered < (S.settings.queue_low_days || 3));
   if (!low.length) return null;
-  return h('p', { class: 'small muted', style: { marginTop: '12px' } }, 'Running low: ', low.map((r) => `${r.handle} on ${platName(r.platform)} has ${r.days_covered} days queued`).join('; '), '. ', h('a', { href: '#claude' }, 'Ask Claude to plan the next batch'), '.');
+  return h('p', { class: 'small muted', style: { marginTop: '12px' } }, 'Running low: ', low.map((r) => `${r.handle} on ${platName(r.platform)} has ${r.days_covered} days queued`).join('; '), '. ', h('a', { href: '#autopilot' }, 'Let autopilot draft more'), ' or ', h('a', { href: '#claude' }, 'ask Claude'), '.');
 }
 
 // ---------- target drawer ----------
 async function openTarget(tid) {
-  const rows = await api('/api/targets?limit=3000');
-  const t = rows.find((x) => x.id === tid);
+  const t = await api(`/api/targets/${tid}`).catch((e) => { toast(e.message, true); });
   if (!t) return;
   const opener = document.activeElement;
   const close = () => { scrim.remove(); dr.remove(); opener?.focus?.(); };
@@ -327,12 +355,24 @@ async function openTarget(tid) {
   const metricForm = t.status === 'published' && can('editor') ? h('details', { class: 'more' }, h('summary', {}, 'Enter numbers by hand'),
     h('div', { class: 'grid3', style: { marginTop: '8px' } }, fields.map((k) => field(k[0].toUpperCase() + k.slice(1), f[k] = h('input', { type: 'number', min: 0, value: t.last_metrics?.[k] ?? '' })))),
     h('button', { class: 'btn', style: { marginTop: '8px' }, onclick: (ev) => go('metrics', Object.fromEntries(fields.map((k) => [k, f[k].value === '' ? null : Number(f[k].value)])), 'Saved')(ev) }, 'Save numbers')) : null;
+  const bodyBox = h('div', {}, h('div', { class: 'body' }, t.text || '(no text)'));
+  if (editable && can('editor')) bodyBox.append(h('button', { class: 'btn', onclick: act(async () => {
+    const post = await api(`/api/posts/${t.post_id}`);
+    const others = post.targets.filter((x) => x.id !== t.id && ['queued', 'scheduled', 'pending_approval', 'failed', 'needs_attention'].includes(x.status)).length;
+    const ta = h('textarea', { rows: 9, 'aria-label': 'Post text' }); ta.value = t.text;
+    const all = h('input', { type: 'checkbox' });
+    bodyBox.replaceChildren(h('div', { class: 'stack', style: { margin: '12px 0' } }, ta,
+      others ? h('label', { class: 'check' }, all, `Use this text on the ${others} other account${others > 1 ? 's' : ''} too`) : null,
+      S.me.role === 'editor' && S.security.editor_requires_approval && t.status !== 'pending_approval' ? h('p', { class: 'small muted', style: { margin: 0 } }, 'After a change, an admin approves the post again.') : null,
+      h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: act(async () => { await api(`/api/posts/${t.post_id}`, { method: 'PATCH', body: all.checked ? { text: ta.value } : { overrides: { [t.account_id]: ta.value } } }); close(); await refresh(); rerender(); }, 'Text saved') }, 'Save text'), h('button', { class: 'btn ghost', onclick: () => { close(); openTarget(tid); } }, 'Discard'))));
+    ta.focus();
+  }) }, 'Edit text'));
   const dr = h('aside', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Post details' },
     h('button', { class: 'btn ghost close', onclick: close }, 'Close'),
     h('div', { class: 'row' }, platDot(t.platform), h('b', {}, `${platName(t.platform)} ${t.handle}`), h('span', { class: `pill ${t.status}` }, STATUS_LABEL[t.status])),
     h('p', { class: 'muted small' }, t.published_at ? `Published ${fmtWhen(t.published_at)}` : t.scheduled_at ? `Goes out ${fmtWhen(t.scheduled_at)}, ${fromNow(t.scheduled_at)} (${t.slot_source === 'optimizer' ? 'picked by the optimizer' : t.slot_source === 'manual' ? 'your time' : t.slot_source || ''})` : 'Waiting for a slot', t.author ? `. Written by ${t.author}.` : ''),
     t.last_error ? h('div', { class: 'alert bad' }, t.last_error) : null,
-    h('div', { class: 'body' }, t.text || '(no text)'),
+    bodyBox,
     t.media_ids?.length ? h('div', { class: 'thumbs' }, t.media_ids.map((m) => h('div', { class: 'thumb' }, h('img', { src: `/api/media/${m}/raw`, alt: '', onerror: (e) => e.target.replaceWith(h('span', { class: 'k' }, 'video')) })))) : null,
     t.external_url ? h('p', {}, h('a', { href: t.external_url, target: '_blank', rel: 'noopener' }, `Open on ${platName(t.platform)}`)) : null,
     t.last_metrics ? h('p', { class: 'small' }, Object.entries(t.last_metrics).filter(([, v]) => v != null).map(([k, v]) => `${Number(v).toLocaleString()} ${k}`).join(', ')) : null,
@@ -343,17 +383,133 @@ async function openTarget(tid) {
     actions.length ? [h('hr'), h('div', { class: 'row' }, actions)] : null);
   document.body.append(scrim, dr);
   dr.querySelector('button').focus();
-  dr.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  dr.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') return close();
+    if (e.key !== 'Tab') return;
+    const f = [...dr.querySelectorAll('a[href],button,input,textarea,select,summary')].filter((x) => !x.disabled && x.offsetParent);
+    const edge = e.shiftKey ? f[0] : f.at(-1);
+    if (document.activeElement === edge) { e.preventDefault(); (e.shiftKey ? f.at(-1) : f[0]).focus(); }
+  });
+}
+
+// ---------- Calendar ----------
+const ymd = (p) => `${p.y}-${pad(p.m)}-${pad(p.d)}`;
+const fmtDay = (s) => new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(`${s}T12:00:00Z`));
+const quietFor = (date) => { const d = ymd(parts(date, tz())); return brand().quiet_dates.find((q) => d >= q.from && d <= q.to); };
+let calMonth = 0; // months from now
+async function calendarView() {
+  const zone = tz(), now = parts(new Date(), zone), today = ymd(now);
+  const first = new Date(Date.UTC(now.y, now.m - 1 + calMonth, 1));
+  const lead = (first.getUTCDay() + 6) % 7; // weeks start on Monday
+  const nDays = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+  const days = Array.from({ length: Math.ceil((lead + nDays) / 7) * 7 }, (_, i) => new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), 1 - lead + i)));
+  const at = (d) => zonedToUtc(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), 0, 0, zone);
+  const end = at(new Date(days.at(-1).getTime() + 864e5));
+  const rows = (await api(`/api/targets?from=${at(days[0]).toISOString()}&to=${end.toISOString()}&limit=3000&${inBrand()}`)).filter((t) => t.status !== 'cancelled');
+  const byDay = {};
+  for (const t of rows) (byDay[ymd(parts(new Date(t.published_at || t.scheduled_at), zone))] ??= []).push(t);
+  const movable = (t) => can('editor') && ['scheduled', 'pending_approval', 'failed', 'needs_attention'].includes(t.status);
+  let dragging = null;
+  const chip = (t) => {
+    const p = parts(new Date(t.published_at || t.scheduled_at), zone);
+    // A div, because Firefox never starts a drag from a <button>.
+    return h('div', { class: `cal-post ${t.status}`, role: 'button', tabindex: '0', onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTarget(t.id); } }, draggable: movable(t) ? 'true' : null, style: { borderLeftColor: t.platform === 'x' ? 'var(--ink)' : S.platforms[t.platform]?.color }, onclick: () => openTarget(t.id), 'aria-label': `${platName(t.platform)} ${t.handle}, ${pad(p.h)}:${pad(p.mi)}, ${STATUS_LABEL[t.status]}: ${(t.text || 'media only').slice(0, 80)}`,
+      ondragstart: (e) => { dragging = { t, p }; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', t.id); e.currentTarget.classList.add('lifting'); },
+      ondragend: (e) => { dragging = null; e.currentTarget.classList.remove('lifting'); } },
+    h('b', {}, `${pad(p.h)}:${pad(p.mi)}`), ' ', t.text || '(media only)');
+  };
+  const cell = (d) => {
+    const key = d.toISOString().slice(0, 10), list = byDay[key] || [], past = key < today, other = d.getUTCMonth() !== first.getUTCMonth();
+    const quiet = brand().quiet_dates.find((q) => key >= q.from && key <= q.to);
+    const el = h('div', { class: `cal-day${other ? ' other' : ''}${past ? ' past' : ''}${key === today ? ' today' : ''}${quiet ? ' quiet' : ''}${list.length ? '' : ' none'}` },
+      h('header', {}, h('span', { class: 'num' }, h('span', { class: 'wd' }, DAY[d.getUTCDay()]), d.getUTCDate()), quiet ? h('span', { class: 'why' }, quiet.reason || 'Quiet day') : null,
+        !past && !quiet && can('editor') ? h('a', { class: 'add', href: `#compose?at=${key}T${key === today ? pad(Math.min(23, now.h + 1)) : '10'}:00`, 'aria-label': `New post on ${fmtDay(key)}`, title: 'New post on this day' }, '+') : null),
+      list.slice(0, 4).map(chip), list.length > 4 ? h('button', { class: 'linkish small', onclick: (e) => e.currentTarget.replaceWith(...list.slice(4).map(chip)) }, `${list.length - 4} more`) : null);
+    if (!past && !quiet) {
+      el.addEventListener('dragover', (e) => { if (dragging) { e.preventDefault(); el.classList.add('over'); } });
+      el.addEventListener('dragleave', () => el.classList.remove('over'));
+      el.addEventListener('drop', act(async (e) => {
+        e.preventDefault(); el.classList.remove('over');
+        const { t, p } = dragging || {};
+        if (!t || ymd(p) === key) return;
+        try { await api(`/api/targets/${t.id}/reschedule`, { body: { when: `${key} ${pad(p.h)}:${pad(p.mi)}` } }); toast(`Moved to ${fmtDay(key)}, ${pad(p.h)}:${pad(p.mi)}`); }
+        finally { await refresh(); rerender(); }
+      }));
+    }
+    return el;
+  };
+  const go = (n) => () => { calMonth = n; rerender(); };
+  const title = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', month: 'long', year: 'numeric' }).format(first);
+  const waiting = (S.stats.counts.queued || 0);
+  // On a phone the days stack up, so start at today instead of the 1st.
+  if (calMonth === 0 && innerWidth <= 900) setTimeout(() => { const el = document.querySelector('.cal-day.today'); if (el) scrollTo(0, el.getBoundingClientRect().top + scrollY - 76); }, 60);
+  return [head(title, can('editor') ? (matchMedia('(pointer: coarse)').matches ? 'Tap a post to edit or move it.' : 'Drag a post to another day to move it; it keeps its time. Click one to edit it.') : 'Everything planned and published this month.',
+    h('div', { class: 'row' }, h('button', { class: 'btn', onclick: go(calMonth - 1), 'aria-label': 'Previous month' }, 'Earlier'), h('button', { class: 'btn', onclick: go(0), disabled: calMonth === 0 }, 'This month'), h('button', { class: 'btn', onclick: go(calMonth + 1), 'aria-label': 'Next month' }, 'Later')), can('editor') ? h('a', { class: 'btn primary', href: '#compose' }, 'New post') : null),
+  waiting ? h('p', { class: 'small muted' }, `${waiting} post${waiting > 1 ? 's' : ''} in the queue without a time yet.`) : null,
+  h('div', { class: 'cal' }, [1, 2, 3, 4, 5, 6, 0].map((d) => h('div', { class: 'cal-head' }, DAY[d])), days.map(cell)),
+  rows.length ? null : h('p', { class: 'muted cal-empty' }, 'Nothing planned this month.')];
+}
+
+// ---------- Autopilot ----------
+async function autopilotView() {
+  const st = await api(`/api/autopilot?${inBrand()}`);
+  const admin = can('admin'), dis = admin ? null : true;
+  const pillars = st.pillars.map((p) => ({ ...p }));
+  const box = h('div', { class: 'stack' });
+  const draw = () => box.replaceChildren(...pillars.map((p, i) => {
+    const notes = h('textarea', { rows: 4, disabled: dis, 'aria-label': `Notes for ${p.name || 'pillar'}`, placeholder: 'What to say and which facts may be used: services, prices, results, opinions, stories. Autopilot never goes beyond these.', oninput: (e) => { p.notes = e.target.value; } });
+    notes.value = p.notes || '';
+    return h('div', { class: 'pillar' },
+      h('div', { class: 'row nowrap' }, h('input', { type: 'text', value: p.name, disabled: dis, placeholder: 'e.g. Behind the scenes', 'aria-label': 'Pillar name', oninput: (e) => { p.name = e.target.value; } }),
+        h('label', { class: 'share' }, 'Share', h('input', { type: 'number', min: 1, max: 10, value: p.share || 1, disabled: dis, oninput: (e) => { p.share = Number(e.target.value); } })),
+        admin ? h('button', { class: 'btn ghost danger', type: 'button', onclick: () => { pillars.splice(i, 1); draw(); } }, 'Remove') : null), notes,
+      p.recent !== undefined ? h('p', { class: 'small muted', style: { margin: 0 } }, p.recent ? `${p.recent} recent post${p.recent > 1 ? 's' : ''}` : 'No posts yet') : null);
+  }));
+  if (!pillars.length && admin) pillars.push({ name: '', notes: '', share: 1 });
+  draw();
+  const f = {
+    enabled: h('input', { type: 'checkbox', checked: st.enabled, disabled: dis }), approval: h('input', { type: 'checkbox', checked: st.approval, disabled: dis }),
+    days: h('input', { type: 'number', min: 1, max: 30, value: st.days_ahead, class: 'narrow', disabled: dis }), lang: h('input', { type: 'text', value: st.language, placeholder: 'English', disabled: dis }),
+  };
+  const pickBox = h('div', { class: 'cover' }, st.coverage.map((a) => {
+    const share = Math.min(1, a.have / a.want);
+    return h('label', { class: `cover-row${a.writable ? '' : ' off'}` }, h('input', { type: 'checkbox', value: a.id, checked: a.chosen && a.writable, disabled: dis || !a.writable }),
+      h('span', { class: 'row nowrap' }, platDot(a.platform), h('b', {}, a.handle), h('span', { class: 'muted small' }, platName(a.platform))),
+      h('span', { class: 'track' }, h('span', { style: { width: `${share * 100}%` } })), h('span', { class: 'small num' }, `${a.have} of ${a.want}`), a.writable ? null : h('span', { class: 'small muted note' }, S.platforms[a.platform]?.requiresMedia ? 'Needs an image or video, so plan these with Claude or by hand' : 'Autopilot leaves this one to you'));
+  }));
+  const save = async () => api('/api/autopilot', { method: 'PATCH', body: { project_id: brand().id, enabled: f.enabled.checked, approval: f.approval.checked, days_ahead: Number(f.days.value), language: f.lang.value.trim(), pillars, accounts: [...pickBox.querySelectorAll('input:checked')].map((i) => i.value) } });
+  const problems = h('div', {});
+  return [head('Autopilot', `Keeps ${brand().name}'s queue full. When an account has fewer posts lined up than its cadence needs, primetime drafts the missing ones from your pillars, in your brand voice.`,
+    h('span', { class: `pill ${st.enabled && st.available ? 'published' : 'queued'}` }, st.enabled ? (st.available ? 'On' : 'On, but no AI key') : 'Off')),
+  st.available ? null : h('div', { class: 'alert' }, 'Autopilot writes with your AI key. ', admin ? h('a', { href: '#settings' }, 'Add one in Settings') : 'An admin can add one in Settings', '. Without one, Claude can fill the queue from these same pillars: connect it and ask it to run the "plan" prompt.'),
+  h('div', { class: 'grid2 tight' },
+    h('div', { class: 'panel stack' }, h('h2', {}, 'What this brand talks about'), h('p', { class: 'small muted', style: { margin: 0 } }, 'Three to five pillars work well. A pillar with share 2 gets twice as many posts as one with share 1.'), box,
+      admin && pillars.length < 12 ? h('button', { class: 'btn', type: 'button', style: { justifySelf: 'start' }, onclick: () => { pillars.push({ name: '', notes: '', share: 1 }); draw(); box.lastElementChild.querySelector('input').focus(); } }, 'Add a pillar') : null),
+    h('div', { class: 'stack16' },
+      h('div', { class: 'panel stack' }, h('h2', {}, `Lined up for the next ${st.days_ahead} day${st.days_ahead > 1 ? 's' : ''}`), st.coverage.length ? pickBox : h('p', { class: 'muted' }, 'Connect an account first.')),
+      h('div', { class: 'panel stack' }, h('h2', {}, 'How it runs'), h('label', { class: 'check' }, f.enabled, 'Check a few times a day and draft what is missing'), h('label', { class: 'check' }, f.approval, 'Hold every draft for approval (recommended)'),
+        h('div', { class: 'grid2' }, field('Keep this many days full', f.days), field('Language', f.lang)),
+        st.last_run ? h('p', { class: 'small muted', style: { margin: 0 } }, `Last wrote ${st.last_created} post${st.last_created === 1 ? '' : 's'} ${fromNow(st.last_run)}.`) : null,
+        admin ? h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: act(async () => { await save(); await refresh(); rerender(); }, 'Saved') }, 'Save'),
+          st.available ? h('button', { class: 'btn', onclick: act(async () => { await save(); const r = await api('/api/autopilot/run', { body: { project_id: brand().id } }); await refresh(); if (r.problems.length) problems.replaceChildren(h('p', { class: 'small' }, `${r.problems.length} didn't fit: ${r.problems.join(' ')}`)); toast(r.message); if (r.created && !r.problems.length) location.hash = st.approval ? '#posts?status=attention' : '#calendar'; }) }, 'Draft the missing posts now') : null) : null, problems)))];
 }
 
 // ---------- Compose ----------
-const draft = { text: '', media: [], accounts: new Set(), overrides: {}, when: 'queue', at: '', options: {}, approval: false, campaign: '', previewTab: null };
+const BLANK = () => ({ id: null, text: '', media: [], overrides: {}, when: 'queue', at: '', options: {}, approval: false, campaign: '', pillar: '', evergreen: false, recycle: 60, variants: '', previewTab: null });
+const draft = { ...BLANK(), accounts: new Set() };
+const packDraft = () => { const { accounts, previewTab, ...d } = draft; return { ...d, accounts: [...accounts] }; };
+const unpackDraft = (d) => Object.assign(draft, BLANK(), d, { accounts: new Set(d.accounts || []) });
+// What you're writing survives a reload or a closed tab, in this browser only.
+const keepDraft = () => { try { if (draft.text || draft.media.length) localStorage.setItem('pt-writing', JSON.stringify(packDraft())); else localStorage.removeItem('pt-writing'); } catch { /* private mode or full */ } };
+try { const d = JSON.parse(localStorage.getItem('pt-writing')); if (d) unpackDraft(d); } catch { /* nothing saved */ }
 const TEXT_FIRST = ['x', 'threads', 'mastodon', 'bluesky', 'linkedin', 'facebook', 'telegram', 'discord', 'reddit'];
 const FOLD = { instagram: 125, linkedin: 210, facebook: 480, tiktok: 100, threads: 500, x: 280, pinterest: 100 };
 
-async function composeView() {
+async function composeView(params) {
+  if (params?.get('at')) { draft.when = 'at'; draft.at = params.get('at'); }
   if (!S.accounts.length) return [head('New post'), h('div', { class: 'panel empty' }, h('h2', {}, 'Connect an account first'), can('admin') ? h('a', { class: 'btn primary', href: '#accounts' }, 'Connect accounts') : h('p', {}, 'Ask an admin to connect the social accounts.'))];
   const active = S.accounts.filter((a) => a.status !== 'paused');
+  for (const id of [...draft.accounts]) if (!active.some((a) => a.id === id)) draft.accounts.delete(id);
   if (!draft.accounts.size) active.forEach((a) => draft.accounts.add(a.id));
   const chosen = () => active.filter((a) => draft.accounts.has(a.id));
   const plats = () => [...new Set(chosen().map((a) => a.platform))];
@@ -362,7 +518,7 @@ async function composeView() {
   const checks = h('div', {});
   const slotsBox = h('div', {});
   const preview = h('div', { class: 'previews' });
-  const text = h('textarea', { rows: 9, 'aria-label': 'Post text', placeholder: 'Write the post. On X, Threads and Mastodon, a line with only --- starts the next post in the thread.', oninput: (e) => { draft.text = e.target.value; changed(); } });
+  const text = h('textarea', { rows: 9, 'aria-label': 'Post text', placeholder: 'Write the post. On X, Threads, Mastodon and Bluesky, a line with only --- starts the next post in the thread.', oninput: (e) => { draft.text = e.target.value; changed(); } });
   text.value = draft.text;
   const setText = (t) => { draft.text = t; text.value = t; changed(); };
   const counter = h('span', { class: 'counter' });
@@ -453,7 +609,7 @@ async function composeView() {
   const aiBox = can('editor') ? (S.ai.available ? buildAi() : h('div', { class: 'panel ai-off small muted' }, 'AI writing is off. ', can('admin') ? h('a', { href: '#settings' }, 'Add a Claude or OpenAI-compatible key') : 'Ask an admin to add an AI key', ' to draft captions, hooks, hashtags, Arabic versions and alt text here.')) : null;
 
   // --- timing
-  const atIn = h('input', { type: 'datetime-local', value: draft.at, 'aria-label': 'Time', oninput: (e) => { draft.at = e.target.value; } });
+  const atIn = h('input', { type: 'datetime-local', value: draft.at, 'aria-label': 'Time', oninput: (e) => { draft.at = e.target.value; keepDraft(); } });
   const timing = h('div', { class: 'seg', role: 'group', 'aria-label': 'When' }, [['queue', 'Queue it'], ['best', 'Best time soon'], ['at', 'Pick a time'], ['now', 'Now']].map(([k, l]) =>
     h('button', { type: 'button', 'aria-pressed': String(draft.when === k), onclick: () => { draft.when = k; rerenderTiming(); } }, l)));
   const timingHelp = h('p', { class: 'small muted', style: { margin: 0 } });
@@ -467,14 +623,27 @@ async function composeView() {
   // --- options
   const opt = (k, label, attrs = {}) => field(label, h('input', { type: 'text', value: draft.options[k] || '', ...attrs, oninput: (e) => { draft.options[k] = e.target.value; changed(); } }));
   const optionsBox = h('div', { class: 'stack' });
+  for (const ev of ['input', 'change']) optionsBox.addEventListener(ev, () => keepDraft());
+  const pillars = brand().autopilot?.pillars || [];
+  const again = h('div', { class: 'stack' });
+  const drawAgain = () => {
+    const alt = h('textarea', { rows: 4, 'aria-label': 'Alternate versions', placeholder: 'Another way to say it\n===\nAnd a third', oninput: (e) => { draft.variants = e.target.value; keepDraft(); } });
+    alt.value = draft.variants;
+    again.replaceChildren(h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: draft.evergreen, onchange: (e) => { draft.evergreen = e.target.checked; drawAgain(); keepDraft(); } }), 'Evergreen: post it again later'),
+      ...(draft.evergreen ? [field('Repeat after (days)', h('input', { type: 'number', min: 7, max: 730, value: draft.recycle, class: 'narrow', oninput: (e) => { draft.recycle = Number(e.target.value) || 60; keepDraft(); } })),
+        field('Alternate versions (optional)', alt, 'Separate them with a line of ===. They take turns, so followers don\'t see the same text twice.')] : []));
+  };
+  drawAgain();
   function drawOptions() {
     const ps = plats();
-    optionsBox.replaceChildren(
+    swap(optionsBox, 
       opt('first_comment', 'First comment (posted right after; the place for links on LinkedIn and Instagram)'),
       ps.some((p) => ['threads', 'pinterest', 'bluesky', 'reddit', 'linkedin'].includes(p)) ? opt('link', 'Link (preview card on Threads and Bluesky, destination on Pinterest)', { placeholder: 'https://' }) : null,
       ps.some((p) => ['reddit', 'youtube', 'pinterest'].includes(p)) ? opt('title', 'Title (Reddit, YouTube, Pinterest; otherwise the first line)') : null,
       ps.includes('reddit') ? opt('subreddit', 'Subreddit', { placeholder: 'SideProject' }) : null,
       ps.includes('tiktok') ? field('TikTok', h('select', { onchange: (e) => { draft.options.tiktok_mode = e.target.value; } }, h('option', { value: 'direct' }, 'Post directly (public needs an audited TikTok app)'), h('option', { value: 'inbox', selected: draft.options.tiktok_mode === 'inbox' }, 'Send to my TikTok inbox as a draft'))) : null,
+      pillars.length ? field('Pillar', h('select', { onchange: (e) => { draft.pillar = e.target.value; keepDraft(); } }, h('option', { value: '' }, 'None'), pillars.map((p) => h('option', { value: p.name, selected: p.name === draft.pillar }, p.name)))) : null,
+      again,
       field('Campaign (groups posts in insights)', h('input', { type: 'text', value: draft.campaign, oninput: (e) => { draft.campaign = e.target.value; } })),
       can('admin') ? h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: draft.approval, onchange: (e) => { draft.approval = e.target.checked; } }), 'Hold for approval before it is scheduled') : (S.security.editor_requires_approval ? h('p', { class: 'small muted', style: { margin: 0 } }, 'An admin approves your posts before they are scheduled.') : null),
     );
@@ -487,18 +656,20 @@ async function composeView() {
     if (!ps.length) return preview.replaceChildren(h('p', { class: 'muted small' }, 'Pick an account to see a preview.'));
     if (!draft.previewTab || !ps.some((a) => a.id === draft.previewTab)) draft.previewTab = ps[0].id;
     const a = ps.find((x) => x.id === draft.previewTab);
-    const t = textFor(a.platform).split(/\n-{3,}\n/)[0];
+    const parts = S.platforms[a.platform]?.thread ? textFor(a.platform).split(/\n-{3,}[ \t]*\n/) : [textFor(a.platform)];
+    const t = parts[0].trim();
     const fold = FOLD[a.platform];
     const shown = fold && t.length > fold ? [t.slice(0, fold).trimEnd(), h('span', { class: 'more' }, a.platform === 'linkedin' ? '…see more' : '… more')] : [t];
     const m = draft.media[0];
     const mediaEl = m ? (m.kind === 'video' ? h('video', { src: `/api/media/${m.id}/raw`, muted: true }) : h('img', { src: `/api/media/${m.id}/raw`, alt: '' })) : null;
     const tall = ['tiktok', 'youtube'].includes(a.platform) || (a.platform === 'instagram' && m?.kind === 'video');
-    preview.replaceChildren(
+    swap(preview,
       h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Preview platform' }, ps.map((x) => h('button', { role: 'tab', 'aria-selected': String(x.id === a.id), onclick: () => { draft.previewTab = x.id; drawPreview(); } }, platDot(x.platform), platName(x.platform)))),
       h('div', { class: `pv pv-${a.platform}${tall ? ' tall' : ''}` },
         h('div', { class: 'pv-head' }, h('span', { class: 'avatar', style: { background: S.platforms[a.platform]?.color } }, (a.handle || '?')[0].toUpperCase()), h('div', {}, h('b', {}, a.display_name || a.handle), h('small', { class: 'muted' }, a.platform === 'x' ? `@${a.handle}` : 'Just now'))),
         mediaEl && !TEXT_FIRST.includes(a.platform) ? h('div', { class: 'pv-media' }, mediaEl, draft.media.length > 1 ? h('span', { class: 'pv-count' }, `1/${draft.media.length}`) : null) : null,
         h('div', { class: 'pv-text' }, t ? shown : h('span', { class: 'muted' }, 'Your text appears here')),
+        parts.length > 1 ? parts.slice(1).map((x, i) => h('div', { class: 'pv-text pv-reply' }, h('small', { class: 'muted' }, `${i + 2} of ${parts.length}`), x.trim())) : null,
         mediaEl && TEXT_FIRST.includes(a.platform) ? h('div', { class: 'pv-media wide' }, mediaEl) : null,
         draft.options.first_comment && ['linkedin', 'instagram', 'facebook'].includes(a.platform) ? h('div', { class: 'pv-comment' }, h('b', {}, a.handle), ' ', draft.options.first_comment) : null));
   }
@@ -508,7 +679,7 @@ async function composeView() {
   function changed() {
     const first = plats()[0];
     counter.textContent = first ? `${[...draft.text].length} characters; ${platName(first)} allows ${S.platforms[first].maxChars}` : '';
-    drawPreview();
+    drawPreview(); keepDraft();
     clearTimeout(lintT); lintT = setTimeout(runLint, 350);
   }
   async function runLint() {
@@ -538,12 +709,14 @@ async function composeView() {
     let when = draft.when;
     if (when === 'at') { if (!draft.at) throw new Error('Pick a time'); when = draft.at.replace('T', ' '); }
     if (when === 'now' && !confirm(`Publish to ${draft.accounts.size} account(s) right now?`)) return;
-    const body = { text: draft.text, accounts: [...draft.accounts], media: draft.media.map((m) => m.id), overrides: draft.overrides, when, options: draft.options, campaign: draft.campaign || undefined, approval: draft.approval ? 'required' : 'auto' };
+    const body = { text: draft.text, accounts: [...draft.accounts], media: draft.media.map((m) => m.id), overrides: draft.overrides, when, options: draft.options, campaign: draft.campaign || undefined, project: brand().id, pillar: draft.pillar || undefined, approval: draft.approval ? 'required' : undefined,
+      evergreen: draft.evergreen, recycle_after_days: draft.evergreen ? draft.recycle : undefined, variants: draft.evergreen ? draft.variants.split(/\n={3,}[ \t]*\n/).map((v) => v.trim()).filter(Boolean) : undefined };
     let p;
     try { p = await api('/api/posts', { body }); }
     catch (e) { if (e.data?.lint) runLint(); throw e; }
     const held = p.targets.some((t) => t.status === 'pending_approval');
-    Object.assign(draft, { text: '', media: [], overrides: {}, options: {}, campaign: '', approval: false, at: '' });
+    if (draft.id) api(`/api/drafts/${draft.id}`, { method: 'DELETE' }).catch(() => {});
+    unpackDraft({ accounts: draft.accounts }); keepDraft();
     await refresh(); toast(`${held ? 'Sent for approval' : when === 'now' ? 'Publishing now' : 'Scheduled'}: ${p.targets.length} account${p.targets.length > 1 ? 's' : ''}`); location.hash = '#guide';
   });
 
@@ -555,19 +728,34 @@ async function composeView() {
         aiBox,
         h('div', { class: 'panel stack' }, h('h2', {}, 'When'), timing, atIn, timingHelp),
         h('div', { class: 'panel' }, h('details', { class: 'more' }, h('summary', {}, 'More options'), h('div', { style: { marginTop: '10px' } }, optionsBox))),
-        h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: submit }, 'Schedule post'))),
+        h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: submit }, 'Schedule post'),
+          h('button', { class: 'btn', onclick: act(async () => { if (!draft.text.trim() && !draft.media.length) throw new Error('Nothing to save yet.'); await api('/api/drafts', { body: { id: draft.id, project_id: brand().id, data: { ...packDraft(), id: undefined } } }); unpackDraft({ accounts: draft.accounts }); keepDraft(); location.hash = '#posts?status=drafts'; }, 'Draft saved') }, draft.id ? 'Update draft' : 'Save as draft'),
+          h('button', { class: 'btn ghost', onclick: () => { if ((draft.text || draft.media.length) && !confirm('Clear everything you wrote here?')) return; unpackDraft({}); keepDraft(); rerender(); } }, 'Clear'))),
       h('div', { class: 'stack sticky' }, h('div', { class: 'panel' }, h('h2', {}, 'Preview'), preview), h('div', { class: 'panel' }, h('h2', {}, 'Checks'), checks), h('div', { class: 'panel' }, h('h2', {}, 'Strongest upcoming slots'), slotsBox)))];
 }
 
 // ---------- Posts ----------
-const FILTERS = [['upcoming', 'Upcoming', 'scheduled,queued,publishing'], ['attention', 'Needs you', 'pending_approval,needs_attention,failed'], ['published', 'Published', 'published'], ['cancelled', 'Cancelled', 'cancelled']];
+const FILTERS = [['upcoming', 'Upcoming', 'scheduled,queued,publishing'], ['attention', 'Needs you', 'pending_approval,needs_attention,failed'], ['drafts', 'Drafts', null], ['published', 'Published', 'published'], ['cancelled', 'Cancelled', 'cancelled']];
+const filterChips = (f) => h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter' }, FILTERS.map(([k, l]) => h('button', { 'aria-pressed': String(k === f[0]), onclick: () => { location.hash = `#posts?status=${k}`; } }, l)));
+
+async function draftsView(f) {
+  const drafts = await api(`/api/drafts?${inBrand()}`);
+  const open = (d) => { if ((draft.text || draft.media.length) && draft.id !== d.id && !confirm('Replace what you are writing now?')) return; unpackDraft({ ...d.data, id: d.id }); keepDraft(); location.hash = '#compose'; };
+  return [head('Posts', 'Every post, per account.', can('editor') ? h('a', { class: 'btn primary', href: '#compose' }, 'New post') : null), h('div', { class: 'row toolbar' }, filterChips(f)),
+    drafts.length ? h('div', { class: 'panel flush' }, h('table', { class: 'list' }, h('tbody', {}, drafts.map((d) => h('tr', {},
+      h('td', { class: 'txt' }, h('p', {}, d.data.text || '(media only)'), h('div', { class: 'small muted' }, `Saved ${fromNow(d.updated_at)}${d.author ? ` by ${d.author}` : ''}${d.data.media?.length ? `, ${d.data.media.length} file${d.data.media.length > 1 ? 's' : ''}` : ''}`)),
+      h('td', {}, can('editor') ? h('div', { class: 'row nowrap end' }, h('button', { class: 'btn', onclick: () => open(d) }, 'Continue writing'), h('button', { class: 'btn ghost danger', onclick: act(async () => { if (!confirm('Delete this draft?')) return; await api(`/api/drafts/${d.id}`, { method: 'DELETE' }); if (draft.id === d.id) draft.id = null; rerender(); }) }, 'Delete')) : null))))))
+      : h('div', { class: 'panel empty' }, h('p', {}, 'No drafts. Save one from the New post page when an idea isn\'t ready yet.'))];
+}
+
 let postSearch = '';
 async function postsView(params) {
   const f = FILTERS.find((x) => x[0] === params.get('status')) || FILTERS[0];
-  const rows = await api(`/api/targets?status=${f[2]}&limit=500${postSearch ? `&q=${encodeURIComponent(postSearch)}` : ''}`);
+  if (f[0] === 'drafts') return draftsView(f);
+  const rows = await api(`/api/targets?status=${f[2]}&limit=500&${inBrand()}${postSearch ? `&q=${encodeURIComponent(postSearch)}` : ''}`);
   if (f[0] === 'published') rows.reverse();
   const selected = new Set();
-  const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter' }, FILTERS.map(([k, l]) => h('button', { 'aria-pressed': String(k === f[0]), onclick: () => { location.hash = `#posts?status=${k}`; } }, l)));
+  const chips = filterChips(f);
   const search = h('input', { type: 'search', placeholder: 'Search text or campaign, then Enter', value: postSearch, 'aria-label': 'Search posts', onkeydown: (e) => { if (e.key === 'Enter') { postSearch = e.target.value; rerender(); } } });
   const bulkBar = h('div', { class: 'bulk', hidden: true });
   const bulk = (action, label, cls) => h('button', { class: `btn ${cls || ''}`, onclick: act(async () => { if (action === 'cancel' && !confirm(`Cancel ${selected.size} posts?`)) return; const r = await api('/api/bulk', { body: { action, ids: [...selected] } }); await refresh(); rerender(); return r; }, (r) => `${label}: ${r?.done ?? 0}`) }, label);
@@ -576,14 +764,15 @@ async function postsView(params) {
     bulkBar.replaceChildren(h('span', {}, `${selected.size} selected`),
       f[0] === 'attention' && can('admin') ? bulk('approve', 'Approve') : null,
       f[0] === 'attention' ? bulk('retry', 'Retry') : null,
+      ['attention', 'cancelled'].includes(f[0]) ? bulk('queue', 'Put back in the queue') : null,
       !['cancelled', 'published'].includes(f[0]) ? bulk('cancel', 'Cancel', 'danger') : null);
   };
   const csv = h('textarea', { rows: 6, 'aria-label': 'CSV', placeholder: 'date,time,platforms,text,media,title,subreddit,first_comment,campaign\n2026-12-24,19:30,instagram|x,"Merry Christmas from Old Port",https://…/card.jpg,,,,holiday\n,,linkedin,"No date means: queue it at the best slot",,,,,' });
   const importBox = can('editor') ? h('details', { class: 'more panel' }, h('summary', {}, 'Import a content calendar (CSV)'),
     h('div', { class: 'stack', style: { marginTop: '10px' } }, h('p', { class: 'small muted', style: { margin: 0 } }, 'Columns: date, time, platforms (separate with |), text, media (URLs, separate with |), title, subreddit, first_comment, campaign. Leave date empty to let the optimizer place it.'), csv,
       h('div', { class: 'row' },
-        h('button', { class: 'btn', onclick: act(async () => { const r = await api('/api/import', { body: { csv: csv.value, dry_run: true } }); toast(`${r.imported} rows OK, ${r.failed} with problems${r.failed ? ': ' + r.results.filter((x) => !x.ok).map((x) => `row ${x.row} ${x.error}`).join('; ') : ''}`, r.failed > 0); }) }, 'Check'),
-        h('button', { class: 'btn primary', onclick: act(async () => { const r = await api('/api/import', { body: { csv: csv.value } }); await refresh(); toast(`Imported ${r.imported}${r.failed ? `, ${r.failed} failed` : ''}`, r.failed > 0); rerender(); }) }, 'Import')))) : null;
+        h('button', { class: 'btn', onclick: act(async () => { const r = await api('/api/import', { body: { csv: csv.value, project: brand().id, dry_run: true } }); toast(`${r.imported} rows OK, ${r.failed} with problems${r.failed ? ': ' + r.results.filter((x) => !x.ok).map((x) => `row ${x.row} ${x.error}`).join('; ') : ''}`, r.failed > 0); }) }, 'Check'),
+        h('button', { class: 'btn primary', onclick: act(async () => { const r = await api('/api/import', { body: { csv: csv.value, project: brand().id } }); await refresh(); toast(`Imported ${r.imported}${r.failed ? `, ${r.failed} failed` : ''}`, r.failed > 0); rerender(); }) }, 'Import')))) : null;
   const editor = can('editor');
   const table = rows.length ? h('div', { class: 'panel flush' }, h('table', { class: 'list' },
     h('thead', {}, h('tr', {}, editor ? h('th', { class: 'sel' }, h('input', { type: 'checkbox', 'aria-label': 'Select all', onchange: (e) => { document.querySelectorAll('.row-sel').forEach((c) => { c.checked = e.target.checked; c.dispatchEvent(new Event('change')); }); } })) : null, h('th', {}, 'When'), h('th', {}, 'Account'), h('th', {}, 'Post'), h('th', { class: 'hide-sm' }, 'Status'), h('th', { class: 'hide-sm' }, f[0] === 'published' ? 'Results' : ''))),
@@ -625,7 +814,7 @@ let insightAcct = null;
 async function insightsView() {
   if (!S.accounts.length) return [head('Insights'), h('div', { class: 'panel empty' }, h('p', {}, 'Connect accounts and publish a few posts; results show up here after a day.'))];
   if (!S.accounts.some((a) => a.id === insightAcct)) insightAcct = S.accounts[0].id;
-  const [[ins], campaigns] = await Promise.all([api(`/api/insights?account=${insightAcct}&days=120`), api('/api/campaigns')]);
+  const [[ins], campaigns, growth] = await Promise.all([api(`/api/insights?account=${insightAcct}&days=120`), api(`/api/campaigns?${inBrand()}`), api(`/api/growth?${inBrand()}&days=90`)]);
   const sel = h('select', { onchange: (e) => { insightAcct = e.target.value; rerender(); }, 'aria-label': 'Account' }, S.accounts.map((a) => h('option', { value: a.id, selected: a.id === insightAcct }, `${platName(a.platform)} ${a.handle}`)));
   const vals = ins.heatmap.map((x) => x.lift_pct); const max = Math.max(10, ...vals), min = Math.min(-10, ...vals);
   const heat = h('div', { class: 'heat', role: 'img', 'aria-label': 'Expected performance by weekday and hour' },
@@ -646,12 +835,13 @@ async function insightsView() {
     const cell = h('td', {}, h('button', { class: 'btn ghost', onclick: act(async () => { const r = await api(`/api/campaign-report?name=${encodeURIComponent(c.campaign)}`); cell.replaceChildren(h('span', { class: 'small' }, r.measured ? `${Number(r.total_views).toLocaleString()} views, ${lift(r.avg_lift_pct)} vs typical` : 'No results yet')); }) }, 'Results'));
     return h('tr', {}, h('td', {}, c.campaign), h('td', {}, c.posts), h('td', {}, c.published), h('td', {}, c.upcoming), h('td', { class: 'when' }, `${fmtWhen(c.first_at).split(',')[0]} to ${fmtWhen(c.last_at).split(',')[0]}`), cell);
   });
-  return [head('Insights', `${ins.measured_posts} measured posts. Percentages compare against this account's typical post, so a small account and a big one read the same way.`, sel),
+  return [head('Insights', `${ins.measured_posts} measured posts. Percentages compare against this account's typical post, so a small account and a big one read the same way.`, sel, h('a', { class: 'btn', href: `/report?${inBrand()}&days=30`, target: '_blank', rel: 'noopener' }, 'Monthly report'), h('a', { class: 'btn ghost', href: `/api/export.csv?${inBrand()}` }, 'Export CSV')),
     noMetrics ? h('div', { class: 'alert' }, `${platName(ins.account.platform)} doesn't share post numbers with apps. Open a published post and enter numbers by hand so timing can learn.`) : null,
     h('div', { class: 'panel' }, h('div', { class: 'row', style: { justifyContent: 'space-between' } }, h('h2', { style: { margin: 0 } }, 'What to do next'), reviewBtn), h('ul', { class: 'recs', style: { marginTop: '12px' } }, ins.recommendations.map((r) => h('li', {}, r))), aiReview),
     h('div', { class: 'grid2', style: { marginTop: '16px' } },
       h('div', { class: 'panel' }, h('h2', {}, `When it lands (${ins.account.tz})`), heat, h('p', { class: 'small muted' }, 'Faded cells are mostly platform norms; solid cells come from your own posts.')),
       h('div', { class: 'panel' }, h('h2', {}, 'Next strong slots'), h('ul', { class: 'slot-list' }, [...ins.best_upcoming].sort((a, b) => b.expected_lift_pct - a.expected_lift_pct).map((x) => h('li', {}, h('span', {}, fmtWhen(x.at)), h('span', { class: 'muted' }, lift(x.expected_lift_pct))))))),
+    growthPanel(growth),
     h('div', { class: 'grid3', style: { marginTop: '16px' } },
       h('div', { class: 'panel' }, h('h2', {}, 'Formats'), bars(ins.formats)),
       h('div', { class: 'panel' }, h('h2', {}, 'Caption length'), bars(ins.caption_length)),
@@ -660,6 +850,22 @@ async function insightsView() {
       h('div', { class: 'panel' }, h('h2', {}, 'Best posts'), postList(ins.top_posts)),
       h('div', { class: 'panel' }, h('h2', {}, 'Weakest posts'), postList(ins.weakest_posts))),
     campaigns.length ? h('div', { class: 'panel flush', style: { marginTop: '16px' } }, h('h2', { class: 'pad' }, 'Campaigns'), h('table', { class: 'list' }, h('thead', {}, h('tr', {}, h('th', {}, 'Campaign'), h('th', {}, 'Posts'), h('th', {}, 'Published'), h('th', {}, 'Upcoming'), h('th', {}, 'Runs'), h('th', {}, ''))), h('tbody', {}, campRows))) : null];
+}
+
+const SVG = (tag, attrs, ...kids) => { const el = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v); el.append(...kids); return el; };
+function growthPanel(all) {
+  const rows = all.filter((g) => g.followers != null);
+  if (!rows.length) return null;
+  const spark = (g) => {
+    const W = 220, H = 36, v = g.series.map((x) => x.followers), lo = Math.min(...v), hi = Math.max(...v);
+    const t = g.series.map((x) => Date.parse(x.day)), span = Math.max(1, t.at(-1) - t[0]);
+    const pt = g.series.map((x, i) => [4 + ((t[i] - t[0]) / span) * (W - 8), hi === lo ? H / 2 : H - 5 - ((v[i] - lo) / (hi - lo)) * (H - 10)]);
+    return SVG('svg', { viewBox: `0 0 ${W} ${H}`, class: 'spark', role: 'img', 'aria-label': `From ${lo.toLocaleString()} to ${hi.toLocaleString()} followers since ${fmtDay(g.since)}` },
+      SVG('polyline', { points: pt.map((p) => p.map((n) => n.toFixed(1)).join(',')).join(' ') }), SVG('circle', { cx: pt.at(-1)[0], cy: pt.at(-1)[1], r: 3 }));
+  };
+  return h('div', { class: 'panel', style: { marginTop: '16px' } }, h('h2', {}, 'Followers'), h('div', { class: 'growth' }, rows.map((g) => h('div', { class: 'growth-row' },
+    h('span', { class: 'row nowrap' }, platDot(g.platform), h('b', {}, g.handle), h('span', { class: 'muted small' }, platName(g.platform))), g.series.length > 1 ? spark(g) : h('span', { class: 'small muted' }, 'The line starts tomorrow'),
+    h('span', { class: 'num' }, h('b', {}, g.followers.toLocaleString()), g.change != null ? h('span', { class: `small ${g.change < 0 ? 'down' : 'muted'}` }, ` ${g.change >= 0 ? '+' : ''}${g.change.toLocaleString()} since ${fmtDay(g.since)}`) : null)))));
 }
 
 // ---------- Accounts ----------
@@ -676,6 +882,7 @@ async function accountsView() {
         h('td', {}, h('div', { class: 'row nowrap' }, platDot(a.platform), h('b', {}, a.handle)), h('div', { class: 'small muted' }, platName(a.platform), rw[a.id] ? `, ${rw[a.id].days_covered} days queued` : '', exp !== null ? `, access ${exp > 0 ? `for ${exp} more days` : 'expired'}` : ''),
           a.status !== 'active' ? h('div', {}, h('span', { class: `pill ${a.status === 'reauth' ? 'failed' : 'queued'}` }, a.status === 'reauth' ? 'Reconnect needed' : 'Paused')) : null,
           a.last_error && a.status === 'reauth' ? h('div', { class: 'small', style: { color: 'var(--bad)' } }, a.last_error) : null,
+          admin && S.brands.length > 1 ? h('select', { class: 'mini', 'aria-label': `Brand of ${a.handle}`, onchange: act(async (e) => { await api(`/api/accounts/${a.id}`, { method: 'PATCH', body: { project_id: e.target.value } }); await refresh(); rerender(); }, 'Moved') }, S.brands.map((b) => h('option', { value: b.id, selected: b.id === a.project_id }, `Brand: ${b.name}`))) : null,
           a.platform === 'pinterest' && a.boards?.length ? h('select', { 'aria-label': 'Board', disabled: dis, onchange: patch('board_id'), style: { marginTop: '6px' } }, a.boards.map((b) => h('option', { value: b.id, selected: b.id === a.board_id }, `Board: ${b.name}`))) : null),
         h('td', {}, h('input', { type: 'number', step: '0.25', min: '0.05', value: a.cadence_per_day, disabled: dis, class: 'narrow', onchange: patch('cadence_per_day', Number), 'aria-label': 'Posts per day' })),
         h('td', {}, h('input', { type: 'number', step: '0.5', min: '0', value: a.min_gap_minutes / 60, disabled: dis, class: 'narrow', onchange: patch('min_gap_minutes', (v) => Math.round(Number(v) * 60)), 'aria-label': 'Minimum gap in hours' })),
@@ -866,14 +1073,16 @@ function renderQr(el, text) {
 
 // ---------- Settings ----------
 async function settingsView() {
-  const [feeds, events] = await Promise.all([api('/api/feeds'), api('/api/events?limit=30')]);
+  const [allFeeds, events, backup] = await Promise.all([api('/api/feeds'), api('/api/events?limit=30'), api('/api/backup')]);
+  const feeds = allFeeds.filter((f) => f.project_id === brand().id);
   const p = S.projects[0];
   const pf = {};
   const project = h('div', { class: 'panel stack' }, h('h2', {}, 'Brand'),
     h('div', { class: 'grid2' }, field('Name', pf.name = h('input', { type: 'text', value: p.name })), field('Your time zone', pf.timezone = h('input', { type: 'text', value: p.timezone }), 'IANA name, e.g. Asia/Dubai')),
     field('Voice and rules for writing', pf.voice = h('textarea', { rows: 3, placeholder: 'e.g. Plain, confident, no em dashes, no hype words. Old Port is a Dubai brand strategy studio.' }), 'Used by the built-in AI and shared with Claude.'),
+    field('Your website domains', pf.utm_domains = h('input', { type: 'text', value: p.utm_domains || '', placeholder: 'oldport.ae, gaatly.com' }), 'Links to these get campaign tags (utm_source and so on) when a post goes out, so your site analytics show which platform sent each visit. Leave empty to turn it off.'),
     h('label', { class: 'check' }, pf.require_approval = h('input', { type: 'checkbox', checked: !!p.require_approval }), 'Every new post waits for approval'),
-    h('button', { class: 'btn', style: { justifySelf: 'start' }, onclick: act(async () => { await api(`/api/projects/${p.id}`, { method: 'PATCH', body: { name: pf.name.value, timezone: pf.timezone.value, voice: pf.voice.value, require_approval: pf.require_approval.checked } }); await refresh(); rerender(); }, 'Saved') }, 'Save'));
+    h('button', { class: 'btn', style: { justifySelf: 'start' }, onclick: act(async () => { await api(`/api/projects/${p.id}`, { method: 'PATCH', body: { name: pf.name.value, timezone: pf.timezone.value, voice: pf.voice.value, utm_domains: pf.utm_domains.value.trim(), require_approval: pf.require_approval.checked } }); await refresh(); rerender(); }, 'Saved') }, 'Save'));
   pf.voice.value = p.voice || '';
 
   const groups = [['Meta (Facebook + Instagram)', ['META_APP_ID', 'META_APP_SECRET']], ['Threads', ['THREADS_APP_ID', 'THREADS_APP_SECRET']], ['X', ['X_CLIENT_ID', 'X_CLIENT_SECRET']], ['LinkedIn', ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET']], ['TikTok', ['TIKTOK_CLIENT_KEY', 'TIKTOK_CLIENT_SECRET']], ['YouTube (Google)', ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET']], ['Pinterest', ['PINTEREST_APP_ID', 'PINTEREST_APP_SECRET']], ['Reddit', ['REDDIT_CLIENT_ID', 'REDDIT_CLIENT_SECRET', 'REDDIT_USERNAME']], ['AI and GitHub', ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GITHUB_TOKEN']]];
@@ -888,7 +1097,7 @@ async function settingsView() {
   const aiBase = h('input', { type: 'url', value: S.ai.base_url || '' });
   const ai = h('div', { class: 'panel stack' }, h('h2', {}, 'AI writing'),
     h('p', { style: { margin: 0 } }, S.ai.available ? h('span', { class: 'pill published' }, 'Ready') : h('span', { class: 'pill queued' }, 'Off'), ' ', S.ai.available ? `Using ${S.ai.model}.` : 'Add an Anthropic or OpenAI key under Platform apps (a local Ollama server needs no key).'),
-    h('div', { class: 'grid3' }, field('Provider', aiProv), field('Model', aiModel, 'e.g. claude-sonnet-5-5'), field('Base URL', aiBase, 'Only for OpenAI-compatible servers')),
+    h('div', { class: 'grid3' }, field('Provider', aiProv), field('Model', aiModel, 'e.g. claude-sonnet-5-6'), field('Base URL', aiBase, 'Only for OpenAI-compatible servers')),
     h('button', { class: 'btn', style: { justifySelf: 'start' }, onclick: act(async () => { await api('/api/ai-config', { method: 'PATCH', body: { provider: aiProv.value, model: aiModel.value.trim(), base_url: aiBase.value.trim() } }); await refresh(); rerender(); }, 'Saved') }, 'Save'),
     h('p', { class: 'small muted', style: { margin: 0 } }, `Writing skills: ${S.skills.map((s) => s.title.toLowerCase()).join(', ')}.`));
 
@@ -896,22 +1105,51 @@ async function settingsView() {
   const hook = h('input', { type: 'url', value: st.webhook_url || '', placeholder: 'Discord, Slack or ntfy.sh webhook URL' });
   const low = h('input', { type: 'number', min: 1, value: st.queue_low_days ?? 3 });
   const late = h('input', { type: 'number', min: 1, value: st.max_late_hours ?? 6 });
+  const digest = h('input', { type: 'checkbox', checked: !!st.weekly_digest });
   const notifyPub = h('input', { type: 'checkbox', checked: !!st.notify_published });
   const alerts = h('div', { class: 'panel stack' }, h('h2', {}, 'Alerts'),
     field('Send alerts to', hook, 'Other URLs get JSON with an x-primetime-signature HMAC header.'),
     h('div', { class: 'grid2' }, field('Warn when an account has fewer days queued than', low), field('Skip a post that is late by more than (hours)', late)),
+    h('label', { class: 'check' }, digest, 'Send a results summary every Monday at 9:00'),
     h('label', { class: 'check' }, notifyPub, 'Also alert on every successful post'),
-    h('button', { class: 'btn', style: { justifySelf: 'start' }, onclick: act(async () => { await api('/api/settings', { method: 'PATCH', body: { webhook_url: hook.value.trim() || null, queue_low_days: Number(low.value), max_late_hours: Number(late.value), notify_published: notifyPub.checked } }); await refresh(); }, 'Saved') }, 'Save'));
+    h('div', { class: 'row' }, h('button', { class: 'btn', onclick: act(async () => { await api('/api/settings', { method: 'PATCH', body: { weekly_digest: digest.checked,  webhook_url: hook.value.trim() || null, queue_low_days: Number(low.value), max_late_hours: Number(late.value), notify_published: notifyPub.checked } }); await refresh(); }, 'Saved') }, 'Save'),
+      st.webhook_url ? h('button', { class: 'btn ghost', onclick: act(() => api('/api/webhook-test', { body: {} }), 'Sent') }, 'Send a test alert') : null));
 
-  const repo = h('input', { type: 'text', placeholder: 'aijacob/unbot' });
-  const feedAccts = h('div', { class: 'acct-pick' }, S.accounts.filter((a) => !S.platforms[a.platform]?.requiresMedia).map((a) => h('label', {}, h('input', { type: 'checkbox', value: a.id }), platDot(a.platform), `${platName(a.platform)} ${a.handle}`)));
-  const feedBox = h('div', { class: 'panel stack' }, h('h2', {}, 'Release posts from GitHub'),
-    h('p', { class: 'muted', style: { margin: 0 } }, `When a repo publishes a release, primetime drafts launch posts and holds them for approval.${S.ai.available ? ' The AI writes them per platform.' : ''}`),
-    feeds.length ? h('ul', { class: 'plain' }, feeds.map((f) => h('li', { class: 'row' }, h('b', {}, f.config.repo), h('span', { class: 'muted' }, `${(f.config.accounts || []).length} accounts`), h('button', { class: 'btn ghost danger', onclick: act(async () => { await api(`/api/feeds/${f.id}`, { method: 'DELETE' }); rerender(); }) }, 'Remove')))) : null,
-    field('Repository', repo), feedAccts,
-    h('button', { class: 'btn', style: { justifySelf: 'start' }, onclick: act(async () => { const accounts = [...feedAccts.querySelectorAll('input:checked')].map((i) => i.value); await api('/api/feeds', { body: { project_id: p.id, config: { repo: repo.value.trim(), accounts } } }); rerender(); }, 'Watching for releases') }, 'Watch releases'));
+  const src = h('input', { type: 'text', placeholder: 'https://oldport.ae/feed/ or aijacob/unbot', 'aria-label': 'Blog feed or GitHub repository' });
+  const feedAccts = h('div', { class: 'acct-pick' }, S.accounts.filter((a) => !S.platforms[a.platform]?.requiresMedia || a.platform === 'instagram' || a.platform === 'pinterest').map((a) => h('label', {}, h('input', { type: 'checkbox', value: a.id }), platDot(a.platform), `${platName(a.platform)} ${a.handle}`)));
+  const feedBox = h('div', { class: 'panel stack' }, h('h2', {}, 'Turn articles and releases into posts'),
+    h('p', { class: 'muted', style: { margin: 0 } }, `Give the feed of a blog or a GitHub repository. Each new article or release becomes a post that waits for your approval${S.ai.available ? ', written per platform by the AI' : ''}. Instagram and Pinterest join in when the article has an image.`),
+    feeds.length ? h('ul', { class: 'plain' }, feeds.map((f) => h('li', { class: 'row' }, h('b', {}, f.config.repo || f.config.title), h('span', { class: 'muted' }, `${f.kind === 'rss' ? 'articles' : 'releases'}, ${(f.config.accounts || []).length} account${f.config.accounts?.length === 1 ? '' : 's'}`), h('button', { class: 'btn ghost danger', onclick: act(async () => { await api(`/api/feeds/${f.id}`, { method: 'DELETE' }); rerender(); }) }, 'Remove')))) : null,
+    field('Feed or repository', src), feedAccts,
+    h('button', { class: 'btn', style: { justifySelf: 'start' }, onclick: act(async () => {
+      const v = src.value.trim().replace(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(\.git|\/)?$/, '$1');
+      const accounts = [...feedAccts.querySelectorAll('input:checked')].map((i) => i.value);
+      const rss = /^https?:\/\//.test(v);
+      await api('/api/feeds', { body: { project_id: p.id, kind: rss ? 'rss' : 'github_releases', config: rss ? { url: v, accounts } : { repo: v, accounts } } }); rerender();
+    }, 'Watching for new ones') }, 'Watch it'));
+
+  // --- quiet days
+  const qf = h('input', { type: 'date', 'aria-label': 'From' }), qt = h('input', { type: 'date', 'aria-label': 'To' }), qr = h('input', { type: 'text', placeholder: 'Reason, e.g. Eid holiday', 'aria-label': 'Reason' });
+  const saveQuiet = (list, msg) => act(async () => { const r = await api(`/api/projects/${p.id}`, { method: 'PATCH', body: { quiet_dates: list } }); await refresh(); rerender(); toast([msg, r.moved ? `${r.moved} post${r.moved > 1 ? 's' : ''} moved to other days` : '', r.yours ? `${r.yours} you timed yourself will be held` : ''].filter(Boolean).join('. ')); });
+  const quietBox = h('div', { class: 'panel stack' }, h('h2', {}, 'Quiet days'),
+    h('p', { class: 'muted', style: { margin: 0 } }, 'Nothing goes out on these dates: holidays, days of mourning, a competitor\'s big day. Queued posts move to other days on their own.'),
+    p.quiet_dates.length ? h('ul', { class: 'plain' }, p.quiet_dates.map((q, i) => h('li', { class: 'row' }, h('b', {}, q.from === q.to ? fmtDay(q.from) : `${fmtDay(q.from)} to ${fmtDay(q.to)}`), h('span', { class: 'muted' }, q.reason), h('button', { class: 'btn ghost danger', onclick: saveQuiet(p.quiet_dates.filter((_, k) => k !== i), 'Removed') }, 'Remove')))) : null,
+    h('div', { class: 'row' }, qf, qt, qr, h('button', { class: 'btn', onclick: (e) => { if (!qf.value) return toast('Pick the first day', true); saveQuiet([...p.quiet_dates, { from: qf.value, to: qt.value || qf.value, reason: qr.value }], 'Saved')(e); } }, 'Add')));
+
+  // --- brands and backup
+  const nb = h('input', { type: 'text', placeholder: 'Gaatly', 'aria-label': 'New brand name' });
+  const brands = h('div', { class: 'panel stack' }, h('h2', {}, 'Brands'),
+    h('p', { class: 'muted', style: { margin: 0 } }, 'Each brand has its own accounts, voice, quiet days, autopilot and reports. Switch between them at the top of the menu; move an account on the Accounts page.'),
+    h('ul', { class: 'plain' }, S.brands.map((b) => { const n = S.allAccounts.filter((a) => a.project_id === b.id).length; return h('li', { class: 'row' }, h('b', {}, b.name), h('span', { class: 'muted' }, `${n} account${n === 1 ? '' : 's'}`), S.brands.length > 1 && !n ? h('button', { class: 'btn ghost danger', onclick: act(async () => { if (!confirm(`Remove ${b.name}?`)) return; await api(`/api/projects/${b.id}`, { method: 'DELETE' }); await refresh(); rerender(); }) }, 'Remove') : null); })),
+    h('div', { class: 'row' }, nb, h('button', { class: 'btn', onclick: act(async () => { const b = await api('/api/projects', { body: { name: nb.value, timezone: p.timezone } }); await switchBrand(b.id); }, 'Brand added') }, 'Add brand')));
+  const auto = h('input', { type: 'checkbox', checked: backup.auto, onchange: act(async (e) => { await api('/api/settings', { method: 'PATCH', body: { auto_backup: e.target.checked } }); }, 'Saved') });
+  const backups = h('div', { class: 'panel stack' }, h('h2', {}, 'Backups'),
+    h('p', { style: { margin: 0 } }, backup.last ? [`Last one ${fromNow(backup.last.at)}; ${backup.last.count} kept in `, h('code', {}, backup.last.path.replace(/[\\/][^\\/]+$/, '')), '.'] : 'None yet. They are kept in the backups folder next to your data.'),
+    h('label', { class: 'check' }, auto, 'Back up every day and keep the newest 14'),
+    h('p', { class: 'small muted', style: { margin: 0 } }, 'A backup holds your posts, results and saved sign-ins, and the key that unlocks them. Copy one to another drive now and then. Photos and videos are not included.'),
+    h('button', { class: 'btn', style: { justifySelf: 'start' }, onclick: act(async () => { await api('/api/backup', { body: {} }); rerender(); }, 'Backed up') }, 'Back up now'));
   const log = h('div', { class: 'panel' }, h('h2', {}, 'Publishing activity'), h('table', { class: 'list' }, h('tbody', {}, events.map((e) => h('tr', {}, h('td', { class: 'when' }, fmtWhen(e.at)), h('td', {}, h('span', { class: `pill ${e.level === 'error' ? 'failed' : e.level === 'warn' ? 'pending_approval' : 'queued'}` }, e.kind)), h('td', { class: 'small' }, e.message))))));
-  return [head('Settings', 'Brand, platform apps, AI and alerts. People and security live on the Team page.'), project, creds, ai, alerts, feedBox, log];
+  return [head('Settings', S.brands.length > 1 ? `Settings for ${p.name}. AI, alerts, app keys and backups are shared by every brand.` : 'Brand, platform apps, AI and alerts. People and security live on the Team page.'), h('div', { class: 'grid2 tight' }, h('div', { class: 'stack16' }, project, quietBox, feedBox), h('div', { class: 'stack16' }, ai, alerts, brands, backups)), h('div', { style: { marginTop: '16px' } }, creds), h('div', { style: { marginTop: '16px' } }, log)];
 }
 
 boot().catch((e) => mount(h('p', { class: 'boot' }, e.message)));

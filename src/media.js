@@ -24,13 +24,15 @@ export function sniff(buf) {
   return null;
 }
 
+const PRIVATE = new net.BlockList();
+for (const [a, n] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 3]]) PRIVATE.addSubnet(a, n, 'ipv4');
+for (const [a, n] of [['::', 128], ['::1', 128], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8], ['2002::', 16]]) PRIVATE.addSubnet(a, n, 'ipv6');
 function privateIp(ip) {
-  if (net.isIPv4(ip)) {
-    const [a, b2] = ip.split('.').map(Number);
-    return a === 10 || a === 127 || a === 0 || (a === 169 && b2 === 254) || (a === 172 && b2 >= 16 && b2 <= 31) || (a === 192 && b2 === 168) || (a === 100 && b2 >= 64 && b2 <= 127) || a >= 224;
-  }
-  const l = ip.toLowerCase();
-  return l === '::1' || l === '::' || l.startsWith('fc') || l.startsWith('fd') || l.startsWith('fe80') || (l.startsWith('::ffff:') && privateIp(l.slice(7)));
+  if (net.isIPv4(ip)) return PRIVATE.check(ip, 'ipv4');
+  // IPv4 addresses written as IPv6 (::ffff:127.0.0.1, which URL parsing turns into ::ffff:7f00:1)
+  const v4 = ip.toLowerCase().match(/^::ffff:(?:([\d.]+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/);
+  if (v4) { if (v4[1]) return privateIp(v4[1]); const n = parseInt(v4[2], 16) * 65536 + parseInt(v4[3], 16); return privateIp([24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.')); }
+  return PRIVATE.check(ip, 'ipv6');
 }
 
 export async function assertPublicUrl(url) {
@@ -42,10 +44,29 @@ export async function assertPublicUrl(url) {
   if (!addrs.length || addrs.some(privateIp)) throw new Error(`Refusing to fetch ${u.hostname}: it points to a private or local address.`);
 }
 
+/** fetch for links people paste: public addresses only, checked again on every redirect. */
+export async function safeFetch(url, opts = {}, hops = 5) {
+  await assertPublicUrl(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(30000), ...opts, redirect: 'manual' });
+  if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+    if (!hops) throw new Error('That link redirects too many times.');
+    return safeFetch(new URL(res.headers.get('location'), url).toString(), opts, hops - 1);
+  }
+  return res;
+}
+/** Read a text page or feed, capped so a huge or endless response can't fill memory. */
+export async function safeText(url, maxBytes = 3e6) {
+  const res = await safeFetch(url, { headers: { 'user-agent': 'primetime (+https://github.com/aijacob/primetime)' } });
+  if (!res.ok) throw new Error(`Couldn't read ${url} (HTTP ${res.status})`);
+  const chunks = []; let n = 0;
+  for await (const c of res.body) { chunks.push(c); n += c.length; if (n >= maxBytes) break; }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 /** Local file imports (MCP/CLI) are limited to folders you allow, and never primetime's own data. */
 export function allowedImportPath(p) {
   const real = fs.realpathSync(p);
-  if (real.startsWith(fs.realpathSync(paths.home))) throw new Error('Files inside primetime\'s data folder can\'t be imported.');
+  if ((real + path.sep).startsWith(fs.realpathSync(paths.home) + path.sep)) throw new Error('Files inside primetime\'s data folder can\'t be imported.');
   const roots = (process.env.PRIMETIME_IMPORT_DIRS || os.homedir()).split(path.delimiter).filter(Boolean).map((r) => { try { return fs.realpathSync(r); } catch { return null; } }).filter(Boolean);
   if (!roots.some((r) => real === r || real.startsWith(r + path.sep))) throw new Error(`Only files under ${roots.join(', ')} can be imported (set PRIMETIME_IMPORT_DIRS to change).`);
   return real;
@@ -124,9 +145,7 @@ export async function saveBuffer(buffer, filename, mime) {
 }
 
 export async function importUrl(url, filename) {
-  await assertPublicUrl(url);
-  const res = await fetch(url, { signal: AbortSignal.timeout(300000), redirect: 'manual' });
-  if (res.status >= 300 && res.status < 400 && res.headers.get('location')) return importUrl(new URL(res.headers.get('location'), url).toString(), filename);
+  const res = await safeFetch(url, { signal: AbortSignal.timeout(300000) });
   if (!res.ok) throw new Error(`Could not download ${url}: HTTP ${res.status}`);
   const name = filename || decodeURIComponent(new URL(url).pathname.split('/').pop() || 'download');
   let mime = (res.headers.get('content-type') || '').split(';')[0];
@@ -144,13 +163,17 @@ export async function importPath(p) {
 }
 
 /** Accepts media ids, http(s) URLs or local paths and returns media rows. */
-export async function resolveMediaRefs(refs = []) {
+export async function resolveMediaRefs(refs = [], { local = true } = {}) {
   const out = [];
   for (const r of refs) {
     if (!r) continue;
     if (typeof r === 'string' && r.startsWith('m_') && getMedia(r)) out.push(getMedia(r));
     else if (typeof r === 'string' && /^https?:\/\//.test(r)) out.push(await importUrl(r));
-    else if (typeof r === 'string') out.push(await importPath(r));
+    else if (typeof r === 'string' && r.startsWith('m_') && !/[\\/.]/.test(r)) throw new Error(`No file in the library with id ${r}.`);
+    else if (typeof r === 'string') {
+      if (!local) throw Object.assign(new Error('Only admins can import files from the computer primetime runs on. Upload the file instead.'), { status: 403 });
+      out.push(await importPath(r));
+    }
     else if (r.id) out.push(getMedia(r.id));
   }
   return out;
@@ -160,7 +183,8 @@ export function updateMedia(mid, { alt }) { if (alt !== undefined) run('UPDATE m
 export function deleteMedia(mid) {
   const m = getMedia(mid);
   if (!m) return;
-  const inUse = get("SELECT COUNT(*) n FROM posts p JOIN targets t ON t.post_id = p.id WHERE p.media_ids LIKE ? AND t.status IN ('queued','scheduled','pending_approval','publishing')", `%${mid}%`).n;
+  const inUse = get("SELECT COUNT(*) n FROM posts p JOIN targets t ON t.post_id = p.id WHERE p.media_ids LIKE ? AND t.status IN ('queued','scheduled','pending_approval','publishing','failed','needs_attention')", `%${mid}%`).n
+    || get('SELECT COUNT(*) n FROM drafts WHERE data LIKE ?', `%${mid}%`).n;
   if (inUse) throw new Error('This file is used by a post that hasn\'t gone out yet.');
   fs.rmSync(m.path, { force: true });
   run('DELETE FROM media WHERE id = ?', mid);
@@ -172,6 +196,12 @@ export function listMedia(limit = 100) { return all('SELECT * FROM media ORDER B
 
 export function publicUrl(m) {
   return `${config.publicUrl}/m/${m.id}/${m.public_token}/${encodeURIComponent(m.filename)}`;
+}
+
+/** Where a platform can download this file: our own copy when we're public (it can't change or vanish), else where it came from. */
+export function hostedUrl(m) {
+  if (!/\/\/(localhost|127\.0\.0\.1)/.test(config.publicUrl)) return publicUrl(m);
+  return m.source_url && /^https?:/.test(m.source_url) ? m.source_url : null;
 }
 
 export const readBytes = (m) => fs.readFileSync(m.path);

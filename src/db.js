@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, user_id TEXT, action TEXT NOT NULL, detail TEXT, ip TEXT
 );
 
+CREATE TABLE IF NOT EXISTS drafts (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, user_id TEXT, data TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_stats (
+  account_id TEXT NOT NULL, day TEXT NOT NULL, followers INTEGER NOT NULL, PRIMARY KEY(account_id, day)
+);
+
 CREATE TABLE IF NOT EXISTS feeds (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, config TEXT NOT NULL,
   last_seen TEXT, created_at TEXT NOT NULL
@@ -128,6 +135,12 @@ function migrate(d) {
   add('mcp_codes', 'user_id', 'TEXT');
   add('mcp_tokens', 'user_id', 'TEXT');
   add('mcp_tokens', 'scope', "TEXT DEFAULT 'write'");
+  add('projects', 'quiet_dates', 'TEXT');
+  add('projects', 'utm_domains', 'TEXT');
+  add('projects', 'autopilot', 'TEXT');
+  add('posts', 'pillar', 'TEXT');
+  add('posts', 'variants', 'TEXT');
+  d.exec('CREATE INDEX IF NOT EXISTS targets_post ON targets(post_id); CREATE INDEX IF NOT EXISTS metric_jobs_due ON metric_jobs(done, due_at); CREATE INDEX IF NOT EXISTS events_at ON events(at);');
 }
 
 const norm = (p) => p.map((v) => (v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v));

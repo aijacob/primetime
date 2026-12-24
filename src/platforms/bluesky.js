@@ -1,4 +1,4 @@
-import { http, PlatformError } from '../util.js';
+import { http, PlatformError, postChain, splitThread } from '../util.js';
 import { readBytes } from '../media.js';
 
 const pds = (creds) => (creds.service || 'https://bsky.social').replace(/\/$/, '');
@@ -22,10 +22,23 @@ export function facets(text) {
   return out;
 }
 
-async function publish({ creds, body, options, media }) {
+async function publish({ creds, body, options, media, progress }) {
   const s = await session(creds);
   const auth = { authorization: `Bearer ${s.accessJwt}` };
+  const parts = splitThread(body).filter(Boolean);
+  if (!parts.length) parts.push('');
+  let rootRef = progress?.done?.[0]; // every reply points at the first post and the one before it
+  const done = await postChain(parts, progress, async (text, prev, i) => {
+    const ref = await createPost(s, auth, creds, text, i ? {} : options, i ? [] : media, prev && { root: rootRef, parent: prev });
+    rootRef ??= ref;
+    return ref;
+  });
+  return { externalId: done[0].uri, url: `https://bsky.app/profile/${s.handle}/post/${done[0].uri.split('/').pop()}` };
+}
+
+async function createPost(s, auth, creds, body, options, media, reply) {
   const record = { $type: 'app.bsky.feed.post', text: body, createdAt: new Date().toISOString(), langs: options.langs || ['en'] };
+  if (reply) record.reply = reply;
   const f = facets(body);
   if (f.length) record.facets = f;
   const images = media.filter((m) => m.kind === 'image');
@@ -41,8 +54,7 @@ async function publish({ creds, body, options, media }) {
     record.embed = { $type: 'app.bsky.embed.external', external: { uri: options.link, title: options.link_title || options.link, description: '' } };
   }
   const r = (await http(`${pds(creds)}/xrpc/com.atproto.repo.createRecord`, { method: 'POST', headers: auth, json: { repo: s.did, collection: 'app.bsky.feed.post', record }, commit: true })).data;
-  const rkey = r.uri.split('/').pop();
-  return { externalId: r.uri, url: `https://bsky.app/profile/${s.handle}/post/${rkey}` };
+  return { uri: r.uri, cid: r.cid };
 }
 
 async function metrics({ creds, target }) {
@@ -52,8 +64,13 @@ async function metrics({ creds, target }) {
   return { likes: p.likeCount, comments: p.replyCount, shares: (p.repostCount || 0) + (p.quoteCount || 0), raw: { likeCount: p.likeCount, repostCount: p.repostCount, replyCount: p.replyCount, quoteCount: p.quoteCount } };
 }
 
+async function stats({ creds }) {
+  const s = await session(creds);
+  return (await http(`${pds(creds)}/xrpc/app.bsky.actor.getProfile`, { headers: { authorization: `Bearer ${s.accessJwt}` }, query: { actor: s.did } })).data.followersCount;
+}
+
 export default {
-  id: 'bluesky', publish, metrics,
+  id: 'bluesky', publish, metrics, stats,
   manualFields: [
     { name: 'identifier', label: 'Handle (e.g. you.bsky.social)' },
     { name: 'app_password', label: 'App password (Settings → Privacy and security → App passwords)', secret: true },

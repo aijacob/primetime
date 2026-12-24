@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { config } from './config.js';
+import { config, VERSION } from './config.js';
 import { all, getSetting, setSetting } from './db.js';
 import { log, htmlEscape } from './util.js';
 import * as auth from './auth.js';
@@ -11,9 +11,13 @@ import * as svc from './service.js';
 import * as acc from './accounts.js';
 import { startConnect, finishConnect, manualConnect, connectCatalog } from './connect.js';
 import { saveStream, importUrl, getMedia, listMedia, hasFfmpeg, getMediaMany, updateMedia, deleteMedia } from './media.js';
-import { lintPost } from './lint.js';
+import { lintPost, THREADABLE } from './lint.js';
 import { bestTimes, runway, assignQueued } from './optimizer.js';
-import { insights, overviewStats, recordMetrics, accountInsights, hashtagStats, campaignReport } from './analytics.js';
+import { insights, overviewStats, recordMetrics, accountInsights, hashtagStats, campaignReport, growth } from './analytics.js';
+import { autopilotStatus, setAutopilot, fillProject } from './autopilot.js';
+import { buildReport, reportHtml, exportCsv, digest } from './report.js';
+import { backupNow, lastBackup } from './backup.js';
+import { notify } from './notify.js';
 import { appCredStatus, setAppCreds } from './secrets.js';
 import { listFeeds, addFeed, removeFeed } from './feeds.js';
 import { runSkill, aiConfig, setAiConfig } from './ai.js';
@@ -21,7 +25,6 @@ import { SKILL_LIST } from './skills.js';
 import { SPECS } from './platforms/specs.js';
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
-const VERSION = JSON.parse(fs.readFileSync(path.join(WEB, '..', 'package.json'), 'utf8')).version;
 const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/styles.css': 'styles.css', '/favicon.svg': 'favicon.svg' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
 
@@ -45,6 +48,23 @@ function send(res, status, body, headers = {}) {
 }
 const html = (res, status, body) => send(res, status, body, { 'content-type': 'text/html; charset=utf-8' });
 
+/** Send a file with byte ranges, which video players and Meta's downloader use. */
+function sendFile(req, res, m, headers = {}) {
+  const st = m && fs.statSync(m.path, { throwIfNoEntry: false });
+  if (!st) return send(res, 404, 'not found');
+  const base = { 'content-type': m.mime, 'accept-ranges': 'bytes', ...headers };
+  let start = 0, end = st.size - 1, status = 200;
+  const range = String(req.headers.range || '').match(/^bytes=(\d*)-(\d*)$/);
+  if (range && (range[1] || range[2])) {
+    if (range[1]) { start = +range[1]; if (range[2]) end = Math.min(+range[2], end); } else start = Math.max(0, st.size - +range[2]); // "-500" is the last 500 bytes
+    if (start > end) { res.writeHead(416, { 'content-range': `bytes */${st.size}` }); return res.end(); }
+    status = 206; base['content-range'] = `bytes ${start}-${end}/${st.size}`;
+  }
+  res.writeHead(status, { ...base, 'content-length': end - start + 1 });
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(m.path, { start, end }).on('error', () => res.destroy()).pipe(res);
+}
+
 async function readBody(req, limit = 10 * 1024 * 1024) {
   const chunks = [];
   let n = 0;
@@ -58,21 +78,28 @@ async function readJson(req) {
 }
 async function readForm(req) {
   const t = await readBody(req, 64 * 1024);
-  if ((req.headers['content-type'] || '').includes('application/json')) return JSON.parse(t || '{}');
+  if ((req.headers['content-type'] || '').includes('application/json')) { try { return JSON.parse(t || '{}'); } catch { throw new HttpError(400, 'Invalid JSON'); } }
   return Object.fromEntries(new URLSearchParams(t));
 }
 
-const isLocal = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip'];
+const isLocal = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip']
+  && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host || ''); // a website pointing its own name at 127.0.0.1 is not you
 
 function compactAccount(a) {
   return { id: a.id, project_id: a.project_id, platform: a.platform, handle: a.handle, display_name: a.display_name, driver: a.driver, status: a.status, last_error: a.last_error, tz: a.tz, audience_tz: a.audience_tz, cadence_per_day: a.cadence_per_day, min_gap_minutes: a.min_gap_minutes, active_hours: a.active_hours, token_expires_at: a.token_expires_at, browser_mode: a.meta?.browser_mode, boards: a.meta?.boards, board_id: a.meta?.board_id };
 }
 
-const SETTING_KEYS = ['webhook_url', 'queue_low_days', 'max_late_hours', 'notify_published'];
+const SETTING_KEYS = ['webhook_url', 'queue_low_days', 'max_late_hours', 'notify_published', 'auto_backup', 'weekly_digest'];
+const ADMIN_SETTINGS = ['webhook_url']; // often contains a secret
 
 function need(ctx, role) {
   if (!auth.atLeast(ctx.user, role)) throw new HttpError(403, `This needs the ${role} role.`);
   if (auth.rank(role) >= auth.rank('editor') && ctx.scope !== 'write') throw new HttpError(403, 'This key is read-only.');
+}
+
+function checkSettings(b) {
+  if (b.webhook_url && !/^https?:\/\/\S+$/.test(b.webhook_url)) throw new HttpError(400, 'The alert address must start with https://');
+  for (const [k, lo, hi] of [['queue_low_days', 0, 90], ['max_late_hours', 1, 720]]) if (k in b && !(Number(b[k]) >= lo && Number(b[k]) <= hi)) throw new HttpError(400, `${k.replace(/_/g, ' ')} must be between ${lo} and ${hi}.`);
 }
 
 async function api(req, res, url, ctx, worker) {
@@ -85,6 +112,8 @@ async function api(req, res, url, ctx, worker) {
   let r;
 
   // ---- me ----
+  // Keys act for you; they can't be used to make more keys, change your password or touch two-step sign-in.
+  if (p.startsWith('/api/me') && M !== 'GET' && ctx.via !== 'session') throw new HttpError(403, 'Sign in to the dashboard to change your account.');
   if (p === '/api/me' && M === 'GET') return send(res, 200, { ...auth.publicUser(U), needs_2fa_setup: auth.needs2faSetup(U) });
   if (p === '/api/me' && M === 'PATCH') { const b = await readJson(req); return send(res, 200, auth.updateUser(U, U.id, { name: b.name })); }
   if (p === '/api/me/password' && M === 'POST') {
@@ -115,15 +144,19 @@ async function api(req, res, url, ctx, worker) {
       me: { ...auth.publicUser(U), needs_2fa_setup: auth.needs2faSetup(U) },
       ai: { available: ai.available, provider: ai.provider, model: ai.model, base_url: admin ? ai.baseUrl : undefined }, skills: SKILL_LIST,
       browserWorker: !!worker?.browserEnabled, projects: acc.listProjects(), accounts: acc.listAccounts().map(compactAccount), catalog: connectCatalog(),
-      appCreds: admin ? appCredStatus() : {}, settings: Object.fromEntries(SETTING_KEYS.map((k) => [k, getSetting(k, null)])), security: auth.securitySettings(),
-      runway: runway(), stats: overviewStats(),
-      platforms: Object.fromEntries(Object.entries(SPECS).map(([k, s]) => [k, { name: s.name, color: s.color, maxChars: s.maxChars(), requiresMedia: !!s.requiresMedia, formats: s.formats, signal: s.signal, noMetrics: !!s.noMetrics }])),
+      appCreds: admin ? appCredStatus() : {}, settings: Object.fromEntries(SETTING_KEYS.filter((k) => admin || !ADMIN_SETTINGS.includes(k)).map((k) => [k, getSetting(k, null)])), security: auth.securitySettings(),
+      runway: runway(), stats: overviewStats(), paused: svc.pauseState(),
+      platforms: Object.fromEntries(Object.entries(SPECS).map(([k, s]) => [k, { name: s.name, color: s.color, maxChars: s.maxChars(), requiresMedia: !!s.requiresMedia, formats: s.formats, signal: s.signal, noMetrics: !!s.noMetrics, thread: THREADABLE.includes(k) }])),
     });
   }
 
   // ---- posts (read: viewer, write: editor) ----
   if (p === '/api/targets' && M === 'GET') return send(res, 200, svc.listTargets({ status: q.status ? q.status.split(',') : undefined, from: q.from, to: q.to, account_id: q.account, project_id: q.project, campaign: q.campaign, q: q.q, limit: Math.min(+q.limit || 500, 3000) }));
-  if (p === '/api/campaigns' && M === 'GET') return send(res, 200, svc.listCampaigns());
+  if ((r = m(/^\/api\/targets\/([\w-]+)$/)) && M === 'GET') { const [t] = svc.listTargets({ id: r[1] }); if (!t) throw new HttpError(404, 'That post is gone.'); return send(res, 200, t); }
+  if (p === '/api/campaigns' && M === 'GET') return send(res, 200, svc.listCampaigns({ project_id: q.project }));
+  if (p === '/api/drafts' && M === 'GET') return send(res, 200, svc.listDrafts({ project_id: q.project }));
+  if (p === '/api/drafts' && M === 'POST') { need(ctx, 'editor'); const b = await readJson(req); return send(res, 200, svc.saveDraft({ id: b.id, project_id: b.project_id, data: b.data, actor: U })); }
+  if ((r = m(/^\/api\/drafts\/([\w-]+)$/)) && M === 'DELETE') { need(ctx, 'editor'); svc.deleteDraft(r[1], { actor: U }); return send(res, 200, { ok: true }); }
   if (p === '/api/campaign-report' && M === 'GET') return send(res, 200, campaignReport(q.name));
   if (p === '/api/posts' && M === 'POST') {
     need(ctx, 'editor');
@@ -131,19 +164,18 @@ async function api(req, res, url, ctx, worker) {
     catch (e) { if (e.status) throw e; return send(res, 422, { error: e.message, lint: e.lint }); }
   }
   if ((r = m(/^\/api\/posts\/([\w-]+)$/))) {
-    if (M === 'GET') return send(res, 200, svc.getPost(r[1]) || { error: 'not found' });
+    if (M === 'GET') { const post = svc.getPost(r[1]); if (!post) throw new HttpError(404, 'That post is gone.'); return send(res, 200, post); }
     need(ctx, 'editor');
-    if (M === 'PATCH') { const out = await svc.updatePost(r[1], await readJson(req)); A('post.updated', r[1]); return send(res, 200, out); }
-    if (M === 'DELETE') { const out = svc.deletePost(r[1]); A('post.deleted', r[1]); return send(res, 200, out); }
+    if (M === 'PATCH') { const out = await svc.updatePost(r[1], await readJson(req), { actor: U }); A('post.updated', r[1]); return send(res, 200, out); }
+    if (M === 'DELETE') { const out = svc.deletePost(r[1], { actor: U }); A('post.deleted', r[1]); return send(res, 200, out); }
   }
   if ((r = m(/^\/api\/targets\/([\w-]+)\/([\w-]+)$/)) && M === 'POST') {
     const [, tid, action] = r;
     need(ctx, action === 'approve' ? 'admin' : 'editor');
     const b = await readJson(req);
-    if (action === 'publish-now' && !auth.atLeast(U, 'admin') && all("SELECT 1 FROM targets WHERE (id = ? OR post_id = ?) AND status = 'pending_approval'", tid, tid).length) throw new HttpError(403, 'This post waits for an admin\'s approval.');
     const actions = {
-      approve: () => svc.approve([tid]), cancel: () => svc.cancel(tid), retry: () => svc.retry(tid), 'publish-now': () => svc.publishNow(tid),
-      reschedule: () => svc.reschedule(tid, b.when, { window_hours: b.window_hours }), 'mark-published': () => svc.markPublished(tid, b),
+      approve: () => svc.approve([tid], { actor: U }), cancel: () => svc.cancel(tid, { actor: U }), retry: () => svc.retry(tid, { actor: U }), 'publish-now': () => svc.publishNow(tid, { actor: U }),
+      reschedule: () => svc.reschedule(tid, b.when, { window_hours: b.window_hours, actor: U }), 'mark-published': () => svc.markPublished(tid, { url: b.url, external_id: b.external_id, actor: U }),
       metrics: () => { recordMetrics(tid, b, 'manual'); return { ok: true }; },
     };
     if (!actions[action]) throw new HttpError(404, 'Unknown action');
@@ -154,7 +186,7 @@ async function api(req, res, url, ctx, worker) {
   if (p === '/api/bulk' && M === 'POST') {
     const b = await readJson(req);
     need(ctx, b.action === 'approve' ? 'admin' : 'editor');
-    const fn = { approve: (id) => svc.approve([id]), cancel: (id) => svc.cancel(id), retry: (id) => svc.retry(id) }[b.action];
+    const fn = { approve: (id) => svc.approve([id], { actor: U }), cancel: (id) => svc.cancel(id, { actor: U }), retry: (id) => svc.retry(id, { actor: U }), queue: (id) => svc.reschedule(id, 'queue', { actor: U }) }[b.action];
     if (!fn) throw new HttpError(400, 'Unknown bulk action');
     let n = 0;
     for (const id of [].concat(b.ids || []).slice(0, 500)) { try { fn(id); n++; } catch { /* skip */ } }
@@ -171,10 +203,7 @@ async function api(req, res, url, ctx, worker) {
   // ---- media ----
   if (p === '/api/media' && M === 'GET') return send(res, 200, listMedia(+q.limit || 200).map(({ path: _p, public_token, ...x }) => x));
   if ((r = m(/^\/api\/media\/([\w-]+)\/raw$/)) && M === 'GET') {
-    const mm = getMedia(r[1]);
-    if (!mm || !fs.existsSync(mm.path)) throw new HttpError(404, 'not found');
-    res.writeHead(200, { 'content-type': mm.mime, 'cache-control': 'private, max-age=3600', 'content-disposition': 'inline' });
-    return fs.createReadStream(mm.path).pipe(res);
+    return sendFile(req, res, getMedia(r[1]), { 'cache-control': 'private, max-age=3600', 'content-disposition': 'inline' });
   }
   if (p === '/api/media' && M === 'POST') {
     need(ctx, 'editor');
@@ -194,6 +223,10 @@ async function api(req, res, url, ctx, worker) {
   // ---- analysis ----
   if (p === '/api/best-times' && M === 'GET') { const a = acc.getAccount(q.account); if (!a) throw new HttpError(404, 'account'); return send(res, 200, bestTimes(a, { days: +q.days || 7, count: +q.count || 8 })); }
   if (p === '/api/insights' && M === 'GET') return send(res, 200, await insights({ account_id: q.account, project_id: q.project, days: +q.days || 90 }));
+  if (p === '/api/growth' && M === 'GET') return send(res, 200, growth({ project_id: q.project, account_id: q.account, days: +q.days || 90 }));
+  if (p === '/api/report' && M === 'GET') return send(res, 200, buildReport({ project_id: q.project, days: q.days }));
+  if (p === '/api/export.csv' && M === 'GET') return send(res, 200, exportCsv({ project_id: q.project, days: q.days }), { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="primetime-results.csv"' });
+  if (p === '/api/autopilot' && M === 'GET') return send(res, 200, autopilotStatus(q.project || acc.listProjects()[0].id));
   if (p === '/api/hashtags' && M === 'GET') return send(res, 200, hashtagStats({ account_ids: q.account ? [q.account] : [], platform: q.platform }).slice(0, 50));
   if (p === '/api/events' && M === 'GET') return send(res, 200, all('SELECT * FROM events ORDER BY id DESC LIMIT ?', Math.min(+q.limit || 100, 1000)));
 
@@ -208,12 +241,19 @@ async function api(req, res, url, ctx, worker) {
 
   // ---- admin: accounts, settings, team ----
   need(ctx, 'admin');
-  if (p === '/api/settings' && M === 'PATCH') { const b = await readJson(req); for (const k of SETTING_KEYS) if (k in b) setSetting(k, b[k]); A('settings.updated', Object.keys(b).join(',')); return send(res, 200, { ok: true }); }
+  if (p === '/api/pause' && M === 'POST') { const b = await readJson(req); const out = svc.setPaused(!!b.paused, { reason: b.reason, actor: U }); A(b.paused ? 'publishing.paused' : 'publishing.resumed', b.reason); return send(res, 200, { paused: out }); }
+  if (p === '/api/autopilot' && M === 'PATCH') { const b = await readJson(req); setAutopilot(b.project_id, b); A('autopilot.updated'); return send(res, 200, autopilotStatus(b.project_id)); }
+  if (p === '/api/autopilot/run' && M === 'POST') { const b = await readJson(req); const out = await fillProject(b.project_id); A('autopilot.run', out.message); return send(res, 200, out); }
+  if (p === '/api/backup' && M === 'GET') return send(res, 200, { last: lastBackup(), auto: getSetting('auto_backup', true) });
+  if (p === '/api/backup' && M === 'POST') { const b = backupNow({ keep: 14 }); A('backup'); return send(res, 200, b); }
+  if (p === '/api/webhook-test' && M === 'POST') { if (!getSetting('webhook_url') && !process.env.PRIMETIME_WEBHOOK) throw new HttpError(400, 'Save a webhook URL first.'); const ok = await notify('test', digest() || 'Test alert from primetime. This is where failures, approvals and low queues will show up.'); if (!ok) throw new HttpError(502, 'The webhook did not accept the message. Check the URL.'); return send(res, 200, { ok }); }
+  if (p === '/api/settings' && M === 'PATCH') { const b = await readJson(req); checkSettings(b); for (const k of SETTING_KEYS) if (k in b) setSetting(k, b[k]); A('settings.updated', Object.keys(b).join(',')); return send(res, 200, { ok: true }); }
   if (p === '/api/security' && M === 'PATCH') { auth.setSecuritySettings(await readJson(req)); A('security.updated'); return send(res, 200, auth.securitySettings()); }
   if (p === '/api/ai-config' && M === 'PATCH') { const out = setAiConfig(await readJson(req)); A('ai.config'); return send(res, 200, out); }
   if (p === '/api/app-creds' && M === 'PUT') { const b = await readJson(req); setAppCreds(b); A('app_creds.updated', Object.keys(b).join(',')); return send(res, 200, appCredStatus()); }
   if (p === '/api/projects' && M === 'POST') { const out = acc.createProject(await readJson(req)); A('project.created', out.name); return send(res, 201, out); }
-  if ((r = m(/^\/api\/projects\/([\w-]+)$/)) && M === 'PATCH') { const out = acc.updateProject(r[1], await readJson(req)); A('project.updated', out.name); return send(res, 200, out); }
+  if ((r = m(/^\/api\/projects\/([\w-]+)$/)) && M === 'PATCH') { const b = await readJson(req); let out = acc.updateProject(r[1], b); if ('quiet_dates' in b) out = { ...out, ...svc.applyQuietDates(out.id) }; A('project.updated', out.name); return send(res, 200, out); }
+  if (r && M === 'DELETE') { acc.deleteProject(r[1]); A('project.removed', r[1]); return send(res, 200, { ok: true }); }
   if ((r = m(/^\/api\/accounts\/([\w-]+)$/))) {
     if (M === 'PATCH') {
       const b = await readJson(req);
@@ -236,7 +276,7 @@ async function api(req, res, url, ctx, worker) {
     return send(res, 200, { ok: true });
   }
   if (p === '/api/feeds' && M === 'GET') return send(res, 200, listFeeds());
-  if (p === '/api/feeds' && M === 'POST') { const out = addFeed(await readJson(req)); A('feed.added', out.config.repo); return send(res, 201, out); }
+  if (p === '/api/feeds' && M === 'POST') { const out = await addFeed(await readJson(req)); A('feed.added', out.config.repo || out.config.url); return send(res, 201, out); }
   if ((r = m(/^\/api\/feeds\/([\w-]+)$/)) && M === 'DELETE') { removeFeed(r[1]); return send(res, 200, { ok: true }); }
   if (p === '/api/users' && M === 'GET') return send(res, 200, auth.listUsers());
   if ((r = m(/^\/api\/users\/([\w-]+)$/))) {
@@ -291,10 +331,13 @@ async function authRoutes(req, res, p) {
 
 export function createServer({ worker } = {}) {
   return http.createServer(async (req, res) => {
-    const url = new URL(req.url, config.localUrl);
-    const p = url.pathname;
-    securityHeaders(res);
+    let p = '/';
     try {
+      securityHeaders(res);
+      // req.url is whatever the client typed; anything that isn't a plain path is refused, never thrown.
+      let url;
+      try { if (!/^\/(?!\/)/.test(req.url)) throw new Error(); url = new URL(req.url, config.localUrl); } catch { return send(res, 400, 'Bad request'); }
+      p = url.pathname;
       if (p === '/healthz') return send(res, 200, { ok: true, version: VERSION });
       if (STATIC[p] && req.method === 'GET') {
         const f = path.join(WEB, STATIC[p]);
@@ -303,18 +346,7 @@ export function createServer({ worker } = {}) {
       let r;
       if ((r = p.match(/^\/m\/([\w-]+)\/([\w-]+)\/[^/]+$/)) && ['GET', 'HEAD'].includes(req.method)) {
         const mm = getMedia(r[1]);
-        if (!mm || mm.public_token !== r[2] || !fs.existsSync(mm.path)) return send(res, 404, 'not found');
-        const st = fs.statSync(mm.path);
-        const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
-        if (range) {
-          const start = range[1] ? +range[1] : 0;
-          const end = range[2] ? Math.min(+range[2], st.size - 1) : st.size - 1;
-          if (start > end) return send(res, 416, '');
-          res.writeHead(206, { 'content-type': mm.mime, 'content-length': end - start + 1, 'content-range': `bytes ${start}-${end}/${st.size}`, 'accept-ranges': 'bytes' });
-          return req.method === 'HEAD' ? res.end() : fs.createReadStream(mm.path, { start, end }).pipe(res);
-        }
-        res.writeHead(200, { 'content-type': mm.mime, 'content-length': st.size, 'accept-ranges': 'bytes' });
-        return req.method === 'HEAD' ? res.end() : fs.createReadStream(mm.path).pipe(res);
+        return sendFile(req, res, mm?.public_token === r[2] ? mm : null);
       }
       if (p.startsWith('/.well-known/oauth-protected-resource')) return send(res, 200, auth.protectedResourceMetadata());
       if (p.startsWith('/.well-known/oauth-authorization-server') || p.startsWith('/.well-known/openid-configuration')) return send(res, 200, auth.authServerMetadata());
@@ -360,7 +392,7 @@ export function createServer({ worker } = {}) {
         const out = await handleMcp(msg, ctx);
         if (!out || (Array.isArray(out) && !out.length)) return send(res, 202, '');
         const headers = {};
-        if (!Array.isArray(msg) && msg.method === 'initialize') headers['mcp-session-id'] = Math.random().toString(36).slice(2) + Date.now().toString(36);
+        if (!Array.isArray(msg) && msg.method === 'initialize') headers['mcp-session-id'] = crypto.randomUUID();
         return send(res, 200, out, headers);
       }
 
@@ -376,6 +408,12 @@ export function createServer({ worker } = {}) {
         return await api(req, res, url, ctx, worker);
       }
 
+      if (p === '/report' && req.method === 'GET') {
+        const ctx = auth.authContext(req);
+        if (!ctx || ctx.via !== 'session') return send(res, 302, '', { location: '/' });
+        if (auth.needs2faSetup(ctx.user)) return send(res, 302, '', { location: '/#account' });
+        return html(res, 200, reportHtml(buildReport({ project_id: url.searchParams.get('project'), days: url.searchParams.get('days') })));
+      }
       if ((r = p.match(/^\/connect\/(\w+)$/))) {
         const ctx = auth.authContext(req);
         if (!ctx || ctx.via !== 'session') return send(res, 302, '', { location: '/' });
