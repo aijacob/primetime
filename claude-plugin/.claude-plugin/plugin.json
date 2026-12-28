@@ -3,6 +3,6 @@
   "version": "0.3.0",
   "description": "Plan, check and schedule months of social posts through primetime, timed to each audience's peak hours.",
   "author": { "name": "Athul Iyju Jacob" },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": ["social media", "scheduling", "content calendar", "mcp"]
 }

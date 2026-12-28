@@ -15,7 +15,8 @@
     "examples",
     "windows",
     "deploy",
-    ".env.example"
+    ".env.example",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=22.13"
@@ -39,7 +40,7 @@
     "claude"
   ],
   "author": "Athul Iyju Jacob <aijacob@oldport.ae>",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/aijacob/primetime.git"
