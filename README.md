@@ -122,4 +122,10 @@ npm test
 
 ## License
 
-MIT. Built by Athul Iyju Jacob.
+Apache 2.0. Built by Athul Iyju Jacob.
+
+**Using primetime in your own project?** If you share it or something built on it, keep the [NOTICE](https://github.com/aijacob/primetime/blob/main/NOTICE) file with it, as the license asks. A visible credit is optional and always welcome:
+
+```md
+[![Made with primetime](https://img.shields.io/badge/made_with-primetime-blue)](https://github.com/aijacob/primetime)
+```

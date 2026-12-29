@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The license is now Apache 2.0 instead of MIT, with a NOTICE file that credits Athul Iyju Jacob. Versions already released stay under MIT.
+
 ## 0.3.0
 
 ### Fixed
